@@ -1,0 +1,2480 @@
+"""比對外部音軌和 MKV 內音軌的時間差與速度比。
+
+模型是：
+
+    MKV 時間 = offset + ratio × 外部時間
+
+offset 單位是秒。正值表示外部音軌的開頭落在 MKV 較後面，加入檔案時要延遲。
+ratio > 1 表示外部音軌偏快，mkvmerge 會把時間軸乘上這個比。
+
+不同語言的口白波形不會一樣，所以對齊不用口白頻段。
+用的是低頻（音樂低音、爆炸）、高頻音效、瞬態，以及立體聲側邊
+（中間人聲會被減掉）。口白帶只算出來當參考，不參與對齊。
+對上之後，念白會落在同一個畫面時間。
+
+搜尋先看前 1 分鐘。沒有穩定重合就改前 5 分鐘，再加大到 15、30、60 分鐘。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+from shutil import which
+
+import numpy as np
+from numpy.lib.stride_tricks import as_strided
+from scipy.signal import butter, sosfiltfilt
+
+MKVMERGE_DEFAULT = Path(r"C:\Program Files\MKVToolNix\mkvmerge.exe")
+SAMPLE_RATE = 16000
+HOP = 160
+ENV_HZ = SAMPLE_RATE / HOP
+WINDOW_STEPS = (60.0, 300.0, 900.0, 1800.0, 3600.0)
+MIN_RATIO = 0.95
+MAX_RATIO = 1.05
+MIN_SCORE = 0.30
+MIN_PROMINENCE = 0.045
+MIN_ANCHOR_SCORE = 0.22
+MIN_OVERLAP_S = 8.0
+MIN_SUPPORT_SCORE = 0.18
+
+MOVIE_EXT = {".mkv", ".mk3d", ".mks", ".mp4", ".m4v", ".mov", ".ts", ".m2ts"}
+AUDIO_EXT = {
+    ".mka", ".wav", ".flac", ".mp3", ".aac", ".m4a", ".ac3", ".eac3", ".ec3",
+    ".dts", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mp2", ".thd", ".truehd", ".m4b",
+}
+
+# 口白帶權重是 0：只報告，不拿來決定 offset。
+BASE_WEIGHTS = {
+    "low": 0.30,
+    "high": 0.20,
+    "flux": 0.22,
+    "hits": 0.20,
+    "side": 0.08,
+}
+BAND_LABELS = {
+    "low": "低頻",
+    "high": "高頻音效",
+    "flux": "瞬態",
+    "hits": "關鍵聲響",
+    "side": "立體聲側邊",
+    "speech": "口白帶",
+}
+_LANG = {
+    "jpn": "日語", "ja": "日語",
+    "eng": "英語", "en": "英語",
+    "chi": "中文", "zh": "中文", "zho": "中文",
+    "cmn": "國語", "yue": "粵語", "nan": "閩南語",
+    "kor": "韓語", "ko": "韓語",
+    "fre": "法語", "fra": "法語", "fr": "法語",
+    "ger": "德語", "deu": "德語", "de": "德語",
+    "spa": "西班牙語", "es": "西班牙語",
+    "ita": "義大利語", "it": "義大利語",
+    "und": "未標記",
+}
+_SOS: dict[tuple[float, float, float], np.ndarray] = {}
+_PROGRESS = re.compile(r"(?:Progress|進度)\s*[:：]\s*(\d{1,3})\s*%", re.IGNORECASE)
+_FILM_RATIOS = (
+    1.0,
+    1000 / 1001,
+    1001 / 1000,
+    24 / 25,
+    25 / 24,
+    960 / 1001,
+    25025 / 24000,
+)
+
+# --- MKVTrackPicker 語系與軌道挑選常數 ---
+_ISO_TO_KEY = {
+    "jp": "ja", "jpn": "ja", "ja": "ja",
+    "en": "en", "eng": "en",
+    "es": "es", "spa": "es",
+    "fr": "fr", "fre": "fr", "fra": "fr",
+    "de": "de", "ger": "de", "deu": "de",
+    "zh": "zh", "chi": "zh", "zho": "zh", "cmn": "zh",
+    "ko": "ko", "kor": "ko",
+    "pt": "pt", "por": "pt",
+    "it": "it", "ita": "it",
+    "ru": "ru", "rus": "ru",
+    "nl": "nl", "dut": "nl", "nld": "nl",
+    "cs": "cs", "cze": "cs", "ces": "cs",
+    "ro": "ro", "rum": "ro", "ron": "ro",
+    "el": "el", "gre": "el", "ell": "el",
+    "is": "is", "ice": "is", "isl": "is",
+    "mk": "mk", "mac": "mk", "mkd": "mk",
+    "ms": "ms", "may": "ms", "msa": "ms",
+    "my": "my", "bur": "my", "mya": "my",
+    "fa": "fa", "per": "fa", "fas": "fa",
+    "sq": "sq", "alb": "sq", "sqi": "sq",
+    "hy": "hy", "arm": "hy", "hye": "hy",
+    "eu": "eu", "baq": "eu", "eus": "eu",
+    "ka": "ka", "geo": "ka", "kat": "ka",
+    "bo": "bo", "tib": "bo", "bod": "bo",
+    "cy": "cy", "wel": "cy", "cym": "cy",
+    "mi": "mi", "mao": "mi", "mri": "mi",
+    "sk": "sk", "slo": "sk", "slk": "sk",
+    "sl": "sl", "slv": "sl",
+    "hr": "hr", "hrv": "hr", "scr": "hr",
+    "sr": "sr", "srp": "sr", "scc": "sr",
+    "uk": "uk", "ukr": "uk",
+    "pl": "pl", "pol": "pl",
+    "sv": "sv", "swe": "sv",
+    "no": "no", "nor": "no",
+    "nb": "nb", "nob": "nb",
+    "nn": "nn", "nno": "nn",
+    "da": "da", "dan": "da",
+    "fi": "fi", "fin": "fi",
+    "hu": "hu", "hun": "hu",
+    "tr": "tr", "tur": "tr",
+    "he": "he", "heb": "he",
+    "ar": "ar", "ara": "ar",
+    "hi": "hi", "hin": "hi",
+    "th": "th", "tha": "th",
+    "vi": "vi", "vie": "vi",
+    "id": "id", "ind": "id",
+    "fil": "fil", "tl": "tl", "tgl": "tl",
+    "yue": "yue", "nan": "nan", "hak": "hak", "wuu": "wuu",
+    "gan": "gan", "hsn": "hsn", "cdo": "cdo", "cjy": "cjy",
+    "und": "und",
+}
+_KEY_ALIAS = {
+    "ja": "jpn", "en": "eng", "es": "spa", "fr": "fre", "de": "ger",
+    "zh": "chi", "ko": "kor", "pt": "por", "it": "ita", "ru": "rus",
+    "nl": "dut", "cs": "cze", "ro": "rum", "el": "gre", "pl": "pol",
+    "sv": "swe", "hu": "hun", "tr": "tur", "he": "heb", "ar": "ara",
+    "hi": "hin", "th": "tha", "vi": "vie", "id": "ind", "da": "dan",
+    "fi": "fin", "no": "nor", "uk": "ukr",
+}
+_NAMES = {
+    "ja": "日語", "en": "英語", "zh": "中文", "zh-Hant": "繁體中文", "zh-Hans": "簡體中文",
+    "fr": "法語", "es": "西班牙語", "de": "德語", "ko": "韓語",
+    "pt": "葡萄牙語", "pt-BR": "巴西葡萄牙語", "pt-PT": "葡萄牙語（葡萄牙）",
+    "it": "義大利語", "ru": "俄語", "und": "未標語系",
+    "yue": "粵語", "nan": "閩南語", "hak": "客家話", "wuu": "吳語",
+    "th": "泰語", "vi": "越南語", "id": "印尼語", "ms": "馬來語",
+    "hi": "印地語", "ar": "阿拉伯語", "he": "希伯來語", "tr": "土耳其語",
+    "pl": "波蘭語", "nl": "荷蘭語", "sv": "瑞典語", "no": "挪威語",
+    "nb": "書面挪威語", "nn": "新挪威語", "da": "丹麥語", "fi": "芬蘭語",
+    "cs": "捷克語", "hu": "匈牙利語", "ro": "羅馬尼亞語", "uk": "烏克蘭語",
+    "el": "希臘語", "bg": "保加利亞語", "hr": "克羅埃西亞語", "sr": "塞爾維亞語",
+    "sk": "斯洛伐克語", "sl": "斯洛維尼亞語", "ca": "加泰隆尼亞語", "eu": "巴斯克語",
+    "gl": "加利西亞語", "is": "冰島語", "lv": "拉脫維亞語", "lt": "立陶宛語",
+    "et": "愛沙尼亞語", "fa": "波斯語", "tl": "他加祿語", "fil": "菲律賓語",
+    "ta": "坦米爾語", "bn": "孟加拉語", "ur": "烏爾都語", "my": "緬甸語",
+    "km": "高棉語", "lo": "寮語", "ka": "喬治亞語", "hy": "亞美尼亞語",
+    "mk": "馬其頓語", "sq": "阿爾巴尼亞語", "be": "白俄羅斯語", "bs": "波士尼亞語",
+    "af": "南非語", "sw": "斯瓦希里語", "la": "拉丁語", "eo": "世界語",
+    "cy": "威爾斯語", "ga": "愛爾蘭語", "mul": "多語",
+}
+_CHINESE_PRIMARY = {"zh", "chi", "zho", "cmn"}
+_CHINESE_EXTRA = {"yue", "nan", "hak", "wuu", "gan", "hsn", "cdo", "cjy"}
+_HANT_REGIONS = {"TW", "HK", "MO"}
+_HANS_REGIONS = {"CN", "SG"}
+_SKIP_LANG = {"", "und", "undetermined", "mis", "mul", "zxx"}
+_SUFFIX_BAD = set('\\/:*?"<>|')
+_COMMENTARY = re.compile(
+    r"commentary|commentaries|\bcomments?\b|評論|解說|解说|コメンタリー|コメンタリ",
+    re.IGNORECASE,
+)
+_TYPE_LABEL = {
+    "video": "影片",
+    "audio": "音軌",
+    "subtitles": "字幕",
+    "buttons": "按鈕",
+}
+_KNOWN_TYPES = {"video", "audio", "subtitles", "buttons"}
+_TRACK_FLAGS = (
+    ("video", "-d", "-D"),
+    ("audio", "-a", "-A"),
+    ("subtitles", "-s", "-S"),
+    ("buttons", "-b", "-B"),
+)
+
+
+class AlignError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+@dataclass
+class AudioTrack:
+    track_id: int
+    ffmpeg_index: int
+    codec: str
+    language: str
+    name: str
+    channels: int
+    sample_rate: float
+    default: bool
+
+    def label(self) -> str:
+        lang = _LANG.get(self.language.lower(), self.language or "未標記")
+        parts = [f"#{self.track_id}", lang]
+        if self.codec:
+            parts.append(self.codec)
+        if self.channels:
+            parts.append(f"{self.channels}ch")
+        if self.name:
+            parts.append(self.name)
+        if self.default:
+            parts.append("預設")
+        return " · ".join(parts)
+
+
+@dataclass
+class SubtitleTrack:
+    track_id: int
+    codec: str
+    language: str
+    name: str
+    default: bool
+    forced: bool = False
+
+    def label(self) -> str:
+        lang = _LANG.get(self.language.lower(), self.language or "未標記")
+        parts = [f"#{self.track_id}", lang]
+        if self.codec:
+            parts.append(self.codec)
+        if self.name:
+            parts.append(self.name)
+        if self.default:
+            parts.append("預設")
+        if self.forced:
+            parts.append("強制")
+        return " · ".join(parts)
+
+
+@dataclass
+class TrackInfo:
+    id: int
+    type: str
+    codec: str = ""
+    codec_id: str = ""
+    language: str = ""
+    language_ietf: str = ""
+    name: str = ""
+    default: bool = False
+    forced: bool = False
+    enabled: bool = True
+    commentary: bool = False
+    hearing: bool = False
+    visual: bool = False
+    channels: int | None = None
+    sample_rate: float | None = None
+    dimensions: str = ""
+    keep: bool = True
+    key: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.key:
+            self.key = language_key(self.language, self.language_ietf)
+
+
+@dataclass
+class MediaInfo:
+    path: Path
+    tracks: list[AudioTrack]
+    duration_s: float | None
+    title: str = ""
+    warnings: str = ""
+    subtitles: list[SubtitleTrack] = field(default_factory=list)
+    all_tracks: list[TrackInfo] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.all_tracks and (self.tracks or self.subtitles):
+            synthesized: list[TrackInfo] = []
+            for at in self.tracks:
+                synthesized.append(
+                    TrackInfo(
+                        id=at.track_id,
+                        type="audio",
+                        codec=at.codec,
+                        language=at.language,
+                        name=at.name,
+                        default=at.default,
+                        channels=at.channels or None,
+                        sample_rate=at.sample_rate or None,
+                    )
+                )
+            for st in self.subtitles:
+                synthesized.append(
+                    TrackInfo(
+                        id=st.track_id,
+                        type="subtitles",
+                        codec=st.codec,
+                        language=st.language,
+                        name=st.name,
+                        default=st.default,
+                        forced=st.forced,
+                    )
+                )
+            synthesized.sort(key=lambda item: item.id)
+            self.all_tracks = synthesized
+
+
+@dataclass
+class DropAssignment:
+    movie: Path | None = None
+    external: Path | None = None
+    ignored: list[Path] = field(default_factory=list)
+
+
+@dataclass
+class CheckpointResult:
+    label: str
+    ext_time: float
+    mkv_time: float
+    score: float
+    residual_ms: float = 0.0
+    inlier: bool = True
+
+
+@dataclass
+class AlignResult:
+    offset: float
+    ratio: float
+    score: float
+    prominence: float
+    window_seconds: float
+    accepted: bool
+    overlap_seconds: float
+    band_scores: dict[str, float]
+    speech_score: float | None
+    delay_ms: int
+    ratio_num: int
+    ratio_den: int
+    sync: str
+    notes: list[str]
+    anchor_scores: tuple[float, float] | None = None
+    reason: str = ""
+    checkpoints: list[CheckpointResult] = field(default_factory=list)
+    max_drift_ms: float | None = None
+    cut_mismatch: bool = False
+    manual_adjusted: bool = False
+
+
+def no_window_flags() -> int:
+    if sys.platform == "win32":
+        return subprocess.CREATE_NO_WINDOW
+    return 0
+
+
+def find_tool(preferred: str, default: Path | None, name: str) -> str:
+    candidates = [preferred]
+    if default is not None:
+        candidates.append(str(default))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return str(Path(candidate))
+    found = which(name)
+    if found:
+        return found
+    return str(default) if default is not None else name
+
+
+def find_mkvmerge(preferred: str = "") -> str:
+    if preferred and Path(preferred).is_file():
+        return str(Path(preferred))
+    for candidate in (
+        MKVMERGE_DEFAULT,
+        Path(r"C:\Program Files (x86)\MKVToolNix\mkvmerge.exe"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    found = which("mkvmerge")
+    if found:
+        return found
+    return preferred or str(MKVMERGE_DEFAULT)
+
+
+def find_ffmpeg(preferred: str = "") -> str:
+    if preferred and Path(preferred).is_file():
+        return str(Path(preferred))
+    found = which("ffmpeg")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    extra = [
+        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+    ]
+    if local_app:
+        extra.append(Path(local_app) / r"Microsoft\WinGet\Links\ffmpeg.exe")
+    for candidate in extra:
+        if candidate.is_file():
+            return str(candidate)
+    return preferred or "ffmpeg"
+
+
+def probe_tool(path: str) -> str:
+    if not path:
+        return ""
+    resolved = str(Path(path)) if Path(path).is_file() else (which(path) or "")
+    if not resolved:
+        return ""
+    stem = Path(resolved).stem.lower()
+    flags = ("-version", "--version") if "ffmpeg" in stem else ("--version", "-version")
+    for flag in flags:
+        try:
+            proc = subprocess.run(
+                [resolved, flag],
+                capture_output=True,
+                timeout=20,
+                creationflags=no_window_flags(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        text = proc.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            text = proc.stderr.decode("utf-8", "replace").strip()
+        if proc.returncode == 0 and text:
+            return text.splitlines()[0]
+    return ""
+
+
+def language_key(language: str, language_ietf: str = "") -> str:
+    ietf = (language_ietf or "").strip().replace("_", "-")
+    legacy = (language or "").strip().lower()
+    if ietf and ietf.lower() not in _SKIP_LANG:
+        return _normalize_ietf(ietf)
+    if legacy and legacy not in _SKIP_LANG:
+        return _ISO_TO_KEY.get(legacy, legacy)
+    return "und"
+
+
+def _normalize_ietf(tag: str) -> str:
+    parts = [part for part in tag.split("-") if part]
+    if not parts:
+        return "und"
+    primary = _ISO_TO_KEY.get(parts[0].lower(), parts[0].lower())
+    script = ""
+    region = ""
+    for part in parts[1:]:
+        if len(part) == 4 and part.isalpha() and not script:
+            script = part[:1].upper() + part[1:].lower()
+            continue
+        if len(part) in {2, 3} and part.isalnum() and not region:
+            region = part.upper()
+    if primary in _CHINESE_PRIMARY or primary == "zh":
+        if script in {"Hant", "Hans"}:
+            return f"zh-{script}"
+        if region in _HANT_REGIONS:
+            return "zh-Hant"
+        if region in _HANS_REGIONS:
+            return "zh-Hans"
+        return "zh"
+    if primary == "pt" and region in {"BR", "PT"}:
+        return f"pt-{region}"
+    return primary
+
+
+def is_chinese_key(key: str) -> bool:
+    folded = key.lower()
+    return folded == "zh" or folded.startswith("zh-") or folded in _CHINESE_EXTRA
+
+
+def language_display(key: str) -> str:
+    alias = _KEY_ALIAS.get(key, "")
+    name = _NAMES.get(key, "")
+    bits: list[str] = []
+    if alias and alias != key:
+        bits.append(alias)
+    bits.append(key)
+    if name:
+        bits.append(name)
+    return " · ".join(bits)
+
+
+def track_name_key(name: str) -> str:
+    return (name or "").strip().casefold()
+
+
+def is_commentary(track: TrackInfo) -> bool:
+    if track.commentary:
+        return True
+    return bool(_COMMENTARY.search(track.name or ""))
+
+
+def type_label(track_type: str) -> str:
+    return _TYPE_LABEL.get(track_type, track_type or "其他")
+
+
+def channel_label(channels: int) -> str:
+    return {1: "1ch", 2: "2ch", 6: "5.1", 8: "7.1"}.get(channels, f"{channels}ch")
+
+
+def track_detail(track: TrackInfo) -> str:
+    parts: list[str] = []
+    if track.codec or track.codec_id:
+        parts.append(track.codec or track.codec_id)
+    if track.dimensions:
+        parts.append(track.dimensions)
+    if track.channels:
+        parts.append(channel_label(int(track.channels)))
+    if track.sample_rate:
+        hz = float(track.sample_rate)
+        parts.append(f"{hz / 1000:g} kHz" if hz >= 1000 else f"{hz:g} Hz")
+    return " · ".join(parts)
+
+
+def track_marks(track: TrackInfo) -> str:
+    marks: list[str] = []
+    if track.default:
+        marks.append("預設")
+    if track.forced:
+        marks.append("強制")
+    if is_commentary(track):
+        marks.append("評論")
+    if track.hearing:
+        marks.append("聽障")
+    if track.visual:
+        marks.append("視障")
+    if not track.enabled:
+        marks.append("停用")
+    return " · ".join(marks)
+
+
+def rule_selects(track: TrackInfo, *, keys: set[str], names: set[str]) -> bool:
+    lang_hit = track.key in keys
+    name_hit = track_name_key(track.name) in names
+    if keys and names:
+        return lang_hit or name_hit
+    if keys:
+        return lang_hit
+    if names:
+        return name_hit
+    return False
+
+
+def apply_language_rule(
+    tracks: list[TrackInfo],
+    *,
+    audio_keys: set[str],
+    subtitle_keys: set[str],
+    mode: str,
+    drop_commentary: bool = False,
+    keep_forced_subs: bool = True,
+    audio_names: set[str] | None = None,
+    subtitle_names: set[str] | None = None,
+) -> None:
+    if mode not in {"keep", "remove"}:
+        raise AlignError(f"未知的篩選模式：{mode}")
+    a_keys = set(audio_keys)
+    s_keys = set(subtitle_keys)
+    a_names = set(audio_names or ())
+    s_names = set(subtitle_names or ())
+    for track in tracks:
+        if track.type == "audio":
+            selected = rule_selects(track, keys=a_keys, names=a_names)
+        elif track.type == "subtitles":
+            selected = rule_selects(track, keys=s_keys, names=s_names)
+        else:
+            continue
+        track.keep = selected if mode == "keep" else not selected
+        if track.type == "subtitles" and keep_forced_subs and track.forced:
+            track.keep = True
+        if track.type == "audio" and drop_commentary and is_commentary(track):
+            track.keep = False
+
+
+def apply_preset_rule(
+    tracks: list[TrackInfo],
+    preset: str,
+    *,
+    keep_forced_subs: bool = True,
+    drop_commentary: bool = False,
+) -> None:
+    if preset == "ja-zh":
+        zh_keys = {t.key for t in tracks if t.type == "subtitles" and is_chinese_key(t.key)}
+        apply_language_rule(
+            tracks,
+            audio_keys={"ja"},
+            subtitle_keys=zh_keys or {"zh", "zh-Hant", "zh-Hans"},
+            mode="keep",
+            drop_commentary=drop_commentary,
+            keep_forced_subs=keep_forced_subs,
+        )
+    elif preset == "drop-western":
+        apply_language_rule(
+            tracks,
+            audio_keys={"en", "es", "fr"},
+            subtitle_keys={"en", "es", "fr"},
+            mode="remove",
+            drop_commentary=drop_commentary,
+            keep_forced_subs=keep_forced_subs,
+        )
+    else:
+        raise AlignError(f"未知的預設規則：{preset}")
+
+
+def validate_suffix(suffix: str) -> str:
+    text = suffix.strip()
+    if text.lower().endswith(".mkv"):
+        text = text[:-4].strip()
+    if not text:
+        raise AlignError("後綴不可空白，否則會覆蓋原檔名")
+    if any(ch in text for ch in _SUFFIX_BAD):
+        raise AlignError('後綴不能包含 \\ / : * ? " < > |')
+    if text.endswith(".") or text.endswith(" "):
+        raise AlignError("後綴不能以空白或句點結尾")
+    if text in {".", ".."}:
+        raise AlignError("後綴無效")
+    return text
+
+
+def context_menu_command(pythonw: Path, script: Path) -> str:
+    return f'"{pythonw}" "{script}" "%1"'
+
+
+def _kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in MOVIE_EXT:
+        return "movie"
+    if ext in AUDIO_EXT:
+        return "audio"
+    return "other"
+
+
+def assign_dropped_files(paths, target: str = "auto") -> DropAssignment:
+    """把拖進來的檔案分成 MKV 參考檔和外部音軌。不存在的路徑放進 ignored。"""
+    files: list[Path] = []
+    ignored: list[Path] = []
+    for raw in paths:
+        path = Path(raw)
+        if path.is_file():
+            files.append(path)
+        else:
+            ignored.append(path)
+    movie: Path | None = None
+    external: Path | None = None
+    pool = list(files)
+    if target == "movie" and pool:
+        movie = pool.pop(0)
+    elif target == "external" and pool:
+        external = pool.pop(0)
+    for path in pool:
+        kind = _kind(path)
+        if kind == "movie" and movie is None:
+            movie = path
+        elif kind == "audio" and external is None:
+            external = path
+        elif kind == "movie" and external is None:
+            external = path
+        elif kind == "other" and movie is None:
+            movie = path
+        elif kind == "other" and external is None:
+            external = path
+        else:
+            ignored.append(path)
+    return DropAssignment(movie, external, ignored)
+
+
+def plan_windows(duration: float | None) -> list[float]:
+    """先 1 分鐘、再 5 分鐘，然後 15、30、60 分鐘。檔案較短就停在實際長度。"""
+    if duration is None or duration <= 0:
+        return list(WINDOW_STEPS)
+    if duration < 8:
+        return [float(duration)]
+    chosen: list[float] = []
+    for step in WINDOW_STEPS:
+        if duration > step + 0.5:
+            chosen.append(float(step))
+        else:
+            chosen.append(float(duration))
+            break
+    return chosen
+
+
+def window_label(seconds: float) -> str:
+    if abs(seconds - 60) < 1:
+        return "前 1 分鐘"
+    if abs(seconds - 300) < 1:
+        return "前 5 分鐘"
+    minutes = seconds / 60.0
+    if minutes >= 1 and abs(minutes - round(minutes)) < 0.05:
+        return f"前 {int(round(minutes))} 分鐘"
+    return f"前 {seconds:.0f} 秒"
+
+
+_STANDARD_FILM_FRACTIONS = (
+    (1.0, 1, 1),
+    (1000 / 1001, 1000, 1001),
+    (1001 / 1000, 1001, 1000),
+    (24 / 25, 24, 25),
+    (25 / 24, 25, 24),
+    (960 / 1001, 960, 1001),
+    (25025 / 24000, 25025, 24000),
+)
+
+
+def snap_film_ratio(ratio: float, span_seconds: float, tol_seconds: float = 0.030) -> float:
+    """若估出的速度比與常見影視幀率比在整個跨度上的累積差距 <= tol_seconds，吸附到精確幀率比。"""
+    eff_span = max(float(span_seconds), 20.0)
+    best_val = ratio
+    best_err = tol_seconds + 1.0
+    for value, _num, _den in _STANDARD_FILM_FRACTIONS:
+        err = abs(ratio - value) * eff_span
+        if err <= tol_seconds and err < best_err:
+            best_err = err
+            best_val = value
+    return best_val
+
+
+def ratio_fraction(ratio: float) -> tuple[int, int]:
+    for value, num, den in _STANDARD_FILM_FRACTIONS:
+        if abs(ratio - value) <= 8e-6:
+            return num, den
+    frac = Fraction(ratio).limit_denominator(1000000)
+    return frac.numerator, frac.denominator
+
+
+def sync_argument(track_id: int, offset: float, ratio: float) -> tuple[int, int, int, str]:
+    delay_ms = int(np.round(np.float64(offset) * 1000.0))
+    num, den = ratio_fraction(ratio)
+    return delay_ms, num, den, f"{track_id}:{delay_ms},{num}/{den}"
+
+
+def _fill_sync(result: AlignResult, track_id: int) -> AlignResult:
+    delay_ms, num, den, sync = sync_argument(track_id, result.offset, result.ratio)
+    result.delay_ms = delay_ms
+    result.ratio_num = num
+    result.ratio_den = den
+    result.sync = sync
+    return result
+
+
+def apply_manual_tuning(
+    base: AlignResult | None,
+    offset: float,
+    ratio: float,
+    track_id: int = 0,
+    *,
+    is_manual: bool = True,
+) -> AlignResult:
+    """根據手動微調的 offset（秒）與 ratio 重新計算 sync 參數與頭中尾各點殘差。"""
+    if not np.isfinite(offset) or not np.isfinite(ratio) or not (0.2 <= ratio <= 5.0):
+        raise AlignError("速度比或延遲數值超出合理範圍")
+    if base is None:
+        tuned = AlignResult(
+            offset=float(offset),
+            ratio=float(ratio),
+            score=0.0,
+            prominence=0.0,
+            window_seconds=0.0,
+            accepted=True,
+            overlap_seconds=0.0,
+            band_scores={},
+            speech_score=None,
+            delay_ms=0,
+            ratio_num=1,
+            ratio_den=1,
+            sync="",
+            notes=["手動設定對齊參數。"],
+            manual_adjusted=is_manual,
+        )
+        return _fill_sync(tuned, track_id)
+
+    new_cps: list[CheckpointResult] = []
+    for cp in base.checkpoints:
+        res_ms = float((cp.mkv_time - (offset + ratio * cp.ext_time)) * 1000.0)
+        new_cps.append(
+            CheckpointResult(
+                label=cp.label,
+                ext_time=cp.ext_time,
+                mkv_time=cp.mkv_time,
+                score=cp.score,
+                residual_ms=res_ms,
+                inlier=abs(res_ms) <= 120.0,
+            )
+        )
+    max_drift = max((abs(cp.residual_ms) for cp in new_cps), default=None) if new_cps else None
+    tuned = AlignResult(
+        offset=float(offset),
+        ratio=float(ratio),
+        score=base.score,
+        prominence=base.prominence,
+        window_seconds=base.window_seconds,
+        accepted=True if is_manual else base.accepted,
+        overlap_seconds=base.overlap_seconds,
+        band_scores=dict(base.band_scores),
+        speech_score=base.speech_score,
+        delay_ms=0,
+        ratio_num=1,
+        ratio_den=1,
+        sync="",
+        notes=list(base.notes),
+        anchor_scores=base.anchor_scores,
+        reason="" if is_manual else base.reason,
+        checkpoints=new_cps,
+        max_drift_ms=max_drift,
+        cut_mismatch=base.cut_mismatch,
+        manual_adjusted=is_manual,
+    )
+    return _fill_sync(tuned, track_id)
+
+
+def offset_text(offset: float) -> str:
+    clock = _clock(abs(offset))
+    if offset >= 0.0005:
+        return f"+{offset:.3f} 秒（外部音軌延遲 {clock}）"
+    if offset <= -0.0005:
+        return f"{offset:.3f} 秒（外部音軌提前 {clock}）"
+    return "+0.000 秒（兩邊同時開始）"
+
+
+def ratio_text(ratio: float, num: int, den: int) -> str:
+    if num == den:
+        return "1.000000（同速）"
+    if ratio > 1:
+        note = "外部音軌偏快，時間軸要拉長"
+    else:
+        note = "外部音軌偏慢，時間軸要縮短"
+    return f"{ratio:.6f}（{num}/{den}，{note}）"
+
+
+def formula_text(offset: float, ratio: float) -> str:
+    return f"MKV 時間 = {offset:+.3f} + {ratio:.6f} × 外部時間"
+
+
+def _clock(seconds: float) -> str:
+    total_ms = int(np.round(np.float64(seconds) * 1000.0))
+    milli = total_ms % 1000
+    total_s = total_ms // 1000
+    sec = total_s % 60
+    minutes = (total_s // 60) % 60
+    hours = total_s // 3600
+    if hours:
+        return f"{hours}:{minutes:02d}:{sec:02d}.{milli:03d}"
+    return f"{minutes:02d}:{sec:02d}.{milli:03d}"
+
+
+def band_score_text(scores: dict[str, float], speech: float | None) -> str:
+    parts = []
+    for key in ("low", "high", "flux", "hits", "side"):
+        if key in scores:
+            parts.append(f"{BAND_LABELS[key]} {scores[key]:.2f}")
+    text = "、".join(parts) if parts else "沒有可用頻帶"
+    if speech is not None:
+        text += f"。口白帶參考 {speech:.2f}，這項不參與對齊"
+    return text
+
+
+def checkpoint_summary_text(result: AlignResult) -> str:
+    if not result.checkpoints:
+        return "短音訊（已在單一區間內完整比對）"
+    inliers = [cp for cp in result.checkpoints if cp.inlier]
+    parts: list[str] = []
+    for cp in result.checkpoints:
+        stamp = _clock(cp.ext_time).split(".")[0]
+        tag = f"{cp.label} {stamp} ({cp.residual_ms:+.0f}ms)"
+        if not cp.inlier:
+            tag += "[偏離]"
+        parts.append(tag)
+    drift_str = f"，最大殘差 {result.max_drift_ms:.0f} ms" if result.max_drift_ms is not None else ""
+    head = f"通過 {len(inliers)}/{len(result.checkpoints)} 點{drift_str}："
+    return head + " · ".join(parts)
+
+
+def extract_json(text: str) -> dict:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end < start:
+        raise AlignError("mkvmerge 沒有回傳 JSON")
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise AlignError("mkvmerge 的 JSON 無法解析") from exc
+    if not isinstance(data, dict):
+        raise AlignError("mkvmerge 的 JSON 不是物件")
+    return data
+
+
+def identify_media(mkvmerge: str, path: Path, timeout: float = 180) -> MediaInfo:
+    if not Path(mkvmerge).is_file() and which(mkvmerge) is None:
+        raise AlignError(f"找不到 mkvmerge：{mkvmerge}")
+    proc = subprocess.run(
+        [
+            mkvmerge,
+            "--ui-language", "en",
+            "--output-charset", "UTF-8",
+            "--identification-format", "json",
+            "--identify",
+            str(path),
+        ],
+        capture_output=True,
+        timeout=timeout,
+        creationflags=no_window_flags(),
+    )
+    stdout = proc.stdout.decode("utf-8", "replace")
+    stderr = proc.stderr.decode("utf-8", "replace").strip()
+    if not stdout.strip():
+        raise AlignError(stderr or f"mkvmerge 結束碼 {proc.returncode}")
+    data = extract_json(stdout)
+    if proc.returncode not in {0, 1} and not data.get("tracks"):
+        raise AlignError(stderr or f"mkvmerge 結束碼 {proc.returncode}")
+    container = data.get("container") or {}
+    if container and container.get("recognized") is False:
+        raise AlignError("mkvmerge 無法辨識這個檔案")
+    if container and container.get("supported") is False:
+        raise AlignError("mkvmerge 不支援這個檔案")
+    props = container.get("properties") or {}
+    duration_s = _duration_seconds(props.get("duration"))
+    title = str(props.get("title") or "")
+    tracks: list[AudioTrack] = []
+    subtitles: list[SubtitleTrack] = []
+    all_tracks: list[TrackInfo] = []
+    audio_ordinal = 0
+    for raw in data.get("tracks") or []:
+        if not isinstance(raw, dict) or "id" not in raw:
+            continue
+        kind = str(raw.get("type") or "").lower()
+        track_props = raw.get("properties") or {}
+        track_id = int(raw["id"])
+        codec = str(raw.get("codec") or track_props.get("codec_id") or "")
+        codec_id = str(track_props.get("codec_id") or "")
+        language = str(track_props.get("language") or "")
+        language_ietf = str(track_props.get("language_ietf") or "")
+        name = str(track_props.get("track_name") or "")
+        default = _as_bool(track_props.get("default_track"))
+        forced = _as_bool(track_props.get("forced_track"))
+        enabled = _as_bool(track_props.get("enabled_track", True)) if "enabled_track" in track_props else True
+        channels = _as_int(track_props.get("audio_channels"))
+        sample_rate = _as_float(track_props.get("audio_sampling_frequency"))
+        dim_raw = str(track_props.get("display_dimensions") or track_props.get("pixel_dimensions") or "").strip()
+        dimensions = "" if dim_raw in {"", "0x0"} else dim_raw
+        all_tracks.append(
+            TrackInfo(
+                id=track_id,
+                type=kind,
+                codec=codec,
+                codec_id=codec_id,
+                language=language,
+                language_ietf=language_ietf,
+                name=name,
+                default=default,
+                forced=forced,
+                enabled=enabled,
+                commentary=_as_bool(track_props.get("flag_commentary")),
+                hearing=_as_bool(track_props.get("flag_hearing_impaired")),
+                visual=_as_bool(track_props.get("flag_visual_impaired")),
+                channels=channels or None,
+                sample_rate=sample_rate or None,
+                dimensions=dimensions,
+                keep=True,
+                key=language_key(language, language_ietf),
+            )
+        )
+        if kind == "audio":
+            tracks.append(
+                AudioTrack(
+                    track_id=track_id,
+                    ffmpeg_index=audio_ordinal,
+                    codec=codec,
+                    language=language,
+                    name=name,
+                    channels=channels,
+                    sample_rate=sample_rate,
+                    default=default,
+                )
+            )
+            audio_ordinal += 1
+        elif kind == "subtitles":
+            subtitles.append(
+                SubtitleTrack(
+                    track_id=track_id,
+                    codec=codec,
+                    language=language,
+                    name=name,
+                    default=default,
+                    forced=forced,
+                )
+            )
+    if not tracks and not subtitles:
+        raise AlignError("檔案裡沒有音軌")
+    return MediaInfo(
+        path=Path(path),
+        tracks=tracks,
+        duration_s=duration_s,
+        title=title,
+        warnings=stderr,
+        subtitles=subtitles,
+        all_tracks=all_tracks,
+    )
+
+
+def _duration_seconds(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    # mkvmerge 的 container duration 是奈秒。
+    return number / 1_000_000_000.0
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
+def _band_sos(lo: float, hi: float) -> np.ndarray:
+    key = (float(SAMPLE_RATE), lo, hi)
+    cached = _SOS.get(key)
+    if cached is None:
+        cached = butter(4, [lo, hi], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        _SOS[key] = cached
+    return cached
+
+
+def _log_rms(wave: np.ndarray, hop: int = HOP) -> np.ndarray:
+    count = len(wave) // hop
+    if count <= 0:
+        return np.zeros(1, dtype=np.float64)
+    frames = np.asarray(wave[: count * hop], dtype=np.float64).reshape(count, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    median = float(np.median(rms))
+    if median < 1e-8:
+        median = 1.0
+    return np.log1p(rms / median)
+
+
+def _highpass_envelope(values: np.ndarray, seconds: float = 1.5) -> np.ndarray:
+    win = max(3, int(round(seconds * ENV_HZ)))
+    if len(values) <= win:
+        return values - np.mean(values)
+    kernel = np.ones(win, dtype=np.float64) / win
+    slow = np.convolve(values, kernel, mode="same")
+    return values - slow
+
+
+def _filter_band(wave: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    if len(wave) < HOP * 4:
+        return np.zeros(1, dtype=np.float64)
+    try:
+        filtered = sosfiltfilt(_band_sos(lo, hi), np.asarray(wave, dtype=np.float64))
+    except ValueError:
+        return np.zeros(1, dtype=np.float64)
+    return _highpass_envelope(_log_rms(filtered))
+
+
+def _spectral_flux(wave: np.ndarray) -> np.ndarray:
+    """語音頻段壓低後的頻譜通量。音效和配樂打擊還在，口白起音貢獻很小。"""
+    n_fft = 512
+    if len(wave) < n_fft:
+        return np.zeros(1, dtype=np.float64)
+    samples = np.ascontiguousarray(wave, dtype=np.float64)
+    window = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / SAMPLE_RATE)
+    weight = np.ones(freqs.shape, dtype=np.float64)
+    weight[(freqs >= 250.0) & (freqs <= 3200.0)] = 0.12
+    total = (len(samples) - n_fft) // HOP + 1
+    item = samples.strides[0]
+    flux = np.empty(total, dtype=np.float64)
+    prev: np.ndarray | None = None
+    chunk = 2048
+    for start in range(0, total, chunk):
+        count = min(chunk, total - start)
+        frames = as_strided(
+            samples[start * HOP :],
+            shape=(count, n_fft),
+            strides=(HOP * item, item),
+        )
+        mag = np.abs(np.fft.rfft(frames * window, axis=1))
+        delta = np.empty_like(mag)
+        if prev is None:
+            delta[0] = 0.0
+        else:
+            delta[0] = mag[0] - prev
+        if count > 1:
+            delta[1:] = mag[1:] - mag[:-1]
+        np.maximum(delta, 0.0, out=delta)
+        flux[start : start + count] = delta @ weight
+        prev = mag[-1]
+    # 通量幀的中心比 RMS 幀晚約 11ms，拉回同一個時間格。
+    rms_len = len(samples) // HOP
+    shift = (n_fft / 2 - HOP / 2) / HOP
+    grid = np.arange(rms_len, dtype=np.float64) - shift
+    aligned = np.interp(grid, np.arange(total, dtype=np.float64), flux, left=0.0, right=0.0)
+    median = float(np.median(aligned))
+    if median < 1e-8:
+        median = 1.0
+    return np.log1p(aligned / median)
+
+
+def _hit_feature(flux: np.ndarray) -> np.ndarray | None:
+    if len(flux) < int(3 * ENV_HZ):
+        return None
+    thresh = float(np.quantile(flux, 0.90))
+    hits = np.where(flux >= thresh, flux, 0.0)
+    if int(np.count_nonzero(hits)) < 8:
+        return None
+    kernel = np.array([0.25, 0.6, 1.0, 0.6, 0.25], dtype=np.float64)
+    return np.convolve(hits, kernel, mode="same")
+
+
+def _trim_bands(bands: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    usable = {key: np.asarray(value, dtype=np.float64) for key, value in bands.items() if len(value) > 0}
+    if not usable:
+        return {}
+    length = min(len(value) for value in usable.values())
+    if length <= 1:
+        return {}
+    return {key: value[:length].copy() for key, value in usable.items()}
+
+
+def extract_features(pcm: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray | None]:
+    """pcm 形狀是 (n,) 或 (n, channels)，數值大約在 -1 到 1。"""
+    audio = np.asarray(pcm, dtype=np.float32)
+    if audio.ndim == 1:
+        mid = audio.astype(np.float64, copy=False)
+        side = None
+    elif audio.ndim == 2 and audio.shape[1] >= 2:
+        left = audio[:, 0].astype(np.float64, copy=False)
+        right = audio[:, 1].astype(np.float64, copy=False)
+        mid = (left + right) * 0.5
+        side = (left - right) * 0.5
+        side_power = float(np.dot(side, side))
+        mid_power = float(np.dot(mid, mid)) + 1e-12
+        if side_power / mid_power < 0.01:
+            side = None
+    elif audio.ndim == 2 and audio.shape[1] == 1:
+        mid = audio[:, 0].astype(np.float64, copy=False)
+        side = None
+    else:
+        raise AlignError("音訊形狀無法辨認")
+    bands: dict[str, np.ndarray] = {
+        "low": _filter_band(mid, 40.0, 140.0),
+        "high": _filter_band(mid, 4000.0, 7500.0),
+        "flux": _spectral_flux(mid),
+    }
+    hits = _hit_feature(bands["flux"])
+    if hits is not None:
+        bands["hits"] = hits
+    if side is not None:
+        bands["side"] = _highpass_envelope(_log_rms(side))
+    speech = _filter_band(mid, 300.0, 3000.0)
+    bands = _trim_bands(bands)
+    if len(speech) > 1 and bands:
+        speech = speech[: min(len(speech), len(next(iter(bands.values()))))]
+    elif len(speech) <= 1:
+        speech = None
+    return bands, speech
+
+
+def _adapt_weights(mkv: dict[str, np.ndarray], ext: dict[str, np.ndarray]) -> dict[str, float]:
+    weights: dict[str, float] = {}
+    for key, base in BASE_WEIGHTS.items():
+        if key not in mkv or key not in ext:
+            continue
+        if float(np.std(mkv[key])) < 1e-4 or float(np.std(ext[key])) < 1e-4:
+            continue
+        weights[key] = base
+    total = sum(weights.values())
+    if total <= 0:
+        return {}
+    return {key: value / total for key, value in weights.items()}
+
+
+def pearson_xcorr(a: np.ndarray, b: np.ndarray, min_overlap: int) -> tuple[np.ndarray, np.ndarray]:
+    """每個 lag 的重疊區各自做 Pearson。lag > 0 表示 b[0] 對到 a[lag]。"""
+    series_a = np.ascontiguousarray(a, dtype=np.float64)
+    series_b = np.ascontiguousarray(b, dtype=np.float64)
+    na = int(series_a.size)
+    nb = int(series_b.size)
+    if na < min_overlap or nb < min_overlap or min_overlap < 8:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+    need = na + nb - 1
+    nfft = 1 << (need - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(series_a, nfft) * np.conj(np.fft.rfft(series_b, nfft)), nfft)
+    ca = np.empty(na + 1, dtype=np.float64)
+    ca2 = np.empty(na + 1, dtype=np.float64)
+    cb = np.empty(nb + 1, dtype=np.float64)
+    cb2 = np.empty(nb + 1, dtype=np.float64)
+    ca[0] = ca2[0] = cb[0] = cb2[0] = 0.0
+    np.cumsum(series_a, out=ca[1:])
+    np.cumsum(series_a * series_a, out=ca2[1:])
+    np.cumsum(series_b, out=cb[1:])
+    np.cumsum(series_b * series_b, out=cb2[1:])
+
+    pos = np.arange(0, na - min_overlap + 1, dtype=np.int64)
+    overlap_pos = np.minimum(nb, na - pos)
+    sum_ab_pos = corr[pos]
+    sum_a_pos = ca[pos + overlap_pos] - ca[pos]
+    sum_a2_pos = ca2[pos + overlap_pos] - ca2[pos]
+    sum_b_pos = cb[overlap_pos]
+    sum_b2_pos = cb2[overlap_pos]
+
+    neg_k = np.arange(1, nb - min_overlap + 1, dtype=np.int64)
+
+    def finish(dot, sa, sa2, sb, sb2, overlap):
+        count = overlap.astype(np.float64)
+        centered = dot - sa * sb / count
+        var_a = sa2 - (sa * sa) / count
+        var_b = sb2 - (sb * sb) / count
+        out = np.zeros(dot.shape, dtype=np.float64)
+        ok = (var_a > 1e-10) & (var_b > 1e-10)
+        out[ok] = centered[ok] / np.sqrt(var_a[ok] * var_b[ok])
+        np.clip(out, -1.0, 1.0, out=out)
+        return out
+
+    scores_pos = finish(sum_ab_pos, sum_a_pos, sum_a2_pos, sum_b_pos, sum_b2_pos, overlap_pos)
+    if neg_k.size:
+        overlap_neg = np.minimum(na, nb - neg_k)
+        scores_neg = finish(
+            corr[nfft - neg_k],
+            ca[overlap_neg],
+            ca2[overlap_neg],
+            cb[neg_k + overlap_neg] - cb[neg_k],
+            cb2[neg_k + overlap_neg] - cb2[neg_k],
+            overlap_neg,
+        )
+        lags = np.concatenate((-neg_k[::-1], pos))
+        scores = np.concatenate((scores_neg[::-1], scores_pos))
+    else:
+        lags = pos
+        scores = scores_pos
+    return lags, scores
+
+
+def pearson_at(a: np.ndarray, b: np.ndarray, lag: int) -> float:
+    if lag >= 0:
+        count = min(len(b), len(a) - lag)
+        if count < 8:
+            return 0.0
+        left = a[lag : lag + count]
+        right = b[:count]
+    else:
+        start = -lag
+        count = min(len(a), len(b) - start)
+        if count < 8:
+            return 0.0
+        left = a[:count]
+        right = b[start : start + count]
+    left = left - np.mean(left)
+    right = right - np.mean(right)
+    denom_a = float(np.dot(left, left))
+    denom_b = float(np.dot(right, right))
+    if denom_a <= 1e-12 or denom_b <= 1e-12:
+        return 0.0
+    return float(np.dot(left, right) / np.sqrt(denom_a * denom_b))
+
+
+def _parabolic(scores: np.ndarray, index: int) -> float:
+    if index <= 0 or index >= len(scores) - 1:
+        return float(index)
+    y0 = float(scores[index - 1])
+    y1 = float(scores[index])
+    y2 = float(scores[index + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if denom == 0.0 or not np.isfinite(denom):
+        return float(index)
+    delta = 0.5 * (y0 - y2) / denom
+    if not np.isfinite(delta):
+        return float(index)
+    return float(index) + float(np.clip(delta, -1.0, 1.0))
+
+
+def _overlap_seconds(na: int, nb: int, lag: float, env_hz: float) -> float:
+    lag_i = int(np.floor(lag))
+    if lag_i >= 0:
+        count = min(nb, na - lag_i)
+    else:
+        count = min(na, nb + lag_i)
+    return max(0.0, count / env_hz)
+
+
+def stretch_bands(bands: dict[str, np.ndarray], ratio: float) -> dict[str, np.ndarray]:
+    if not bands or abs(ratio - 1.0) < 1e-8:
+        return bands
+    length = len(next(iter(bands.values())))
+    n_out = max(8, int(round(length * ratio)))
+    src = np.arange(n_out, dtype=np.float64) / ratio
+    last = length - 1
+    valid = int(np.searchsorted(src, last, side="right"))
+    src = src[: max(valid, 1)]
+    grid = np.arange(length, dtype=np.float64)
+    return {key: np.interp(src, grid, np.asarray(values, dtype=np.float64)) for key, values in bands.items()}
+
+
+def _unique_ratios(values) -> list[float]:
+    unique: list[float] = []
+    seen: set[float] = set()
+    for value in values:
+        number = float(value)
+        if number < MIN_RATIO - 1e-6 or number > MAX_RATIO + 1e-6:
+            continue
+        key = round(number, 6)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(number)
+    return unique
+
+
+def _candidate_ratios() -> list[float]:
+    values = list(_FILM_RATIOS)
+    values.extend(np.arange(0.96, 1.045 + 1e-9, 0.0025).tolist())
+    return _unique_ratios(values)
+
+
+def _polish_ratios(hint: float) -> list[float]:
+    return _unique_ratios(np.arange(hint - 0.003, hint + 0.003 + 1e-9, 0.00025))
+
+
+def _combined_curve(
+    reference: dict[str, np.ndarray],
+    query: dict[str, np.ndarray],
+    weights: dict[str, float],
+    min_overlap: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    lags: np.ndarray | None = None
+    combined: np.ndarray | None = None
+    for key, weight in weights.items():
+        band_lags, scores = pearson_xcorr(reference[key], query[key], min_overlap)
+        if band_lags.size == 0:
+            continue
+        if lags is None:
+            lags = band_lags
+            combined = scores * weight
+            continue
+        if len(band_lags) != len(lags) or int(band_lags[0]) != int(lags[0]):
+            raise AlignError("頻帶長度不一致，無法一起比對")
+        combined = combined + scores * weight
+    if lags is None or combined is None:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+    np.nan_to_num(combined, nan=-1.0, posinf=1.0, neginf=-1.0, copy=False)
+    return lags, combined
+
+
+def _peak(lags: np.ndarray, scores: np.ndarray, env_hz: float) -> tuple[float, float, float, int]:
+    index = int(np.argmax(scores))
+    refined = _parabolic(scores, index)
+    lag = float(np.interp(refined, np.arange(len(lags)), lags.astype(np.float64)))
+    best = float(scores[index])
+    exclude = max(1, int(round(0.20 * env_hz)))
+    masked = scores.copy()
+    lo = max(0, index - exclude)
+    hi = min(len(masked), index + exclude + 1)
+    masked[lo:hi] = -np.inf
+    if np.isfinite(masked).any():
+        second = float(np.max(masked))
+    else:
+        second = 0.0
+    prominence = best - second
+    return lag, best, prominence, index
+
+
+def _min_overlap(na: int, nb: int, env_hz: float) -> int:
+    floor = int(round(MIN_OVERLAP_S * env_hz))
+    short = min(na, nb)
+    if short < floor:
+        return max(int(2 * env_hz), short // 2)
+    return floor
+
+
+@dataclass
+class _RawMatch:
+    offset: float
+    ratio: float
+    score: float
+    prominence: float
+    overlap_seconds: float
+    band_scores: dict[str, float]
+    speech_score: float | None
+    lags: np.ndarray
+    scores: np.ndarray
+    anchor_scores: tuple[float, float] | None = None
+
+
+def _match_ratio(
+    reference: dict[str, np.ndarray],
+    query: dict[str, np.ndarray],
+    speech_ref: np.ndarray | None,
+    speech_query: np.ndarray | None,
+    weights: dict[str, float],
+    ratio: float,
+    env_hz: float,
+) -> _RawMatch | None:
+    stretched = stretch_bands(query, ratio)
+    speech_stretched = None
+    if speech_query is not None:
+        speech_stretched = stretch_bands({"speech": speech_query}, ratio)["speech"]
+    ref_len = len(next(iter(reference.values())))
+    qry_len = len(next(iter(stretched.values())))
+    min_overlap = _min_overlap(ref_len, qry_len, env_hz)
+    lags, scores = _combined_curve(reference, stretched, weights, min_overlap)
+    if lags.size == 0:
+        return None
+    lag, score, prominence, index = _peak(lags, scores, env_hz)
+    lag_i = int(np.round(lag))
+    band_scores = {
+        key: pearson_at(reference[key], stretched[key], lag_i)
+        for key in weights
+    }
+    speech_score = None
+    if speech_ref is not None and speech_stretched is not None:
+        speech_score = pearson_at(speech_ref, speech_stretched, lag_i)
+    return _RawMatch(
+        offset=lag / env_hz,
+        ratio=ratio,
+        score=score,
+        prominence=prominence,
+        overlap_seconds=_overlap_seconds(ref_len, qry_len, lag, env_hz),
+        band_scores=band_scores,
+        speech_score=speech_score,
+        lags=lags,
+        scores=scores,
+    )
+
+
+def _score_near(match: _RawMatch, offset: float, env_hz: float) -> float:
+    if match.lags.size == 0:
+        return 0.0
+    target = offset * env_hz
+    index = int(np.argmin(np.abs(match.lags.astype(np.float64) - target)))
+    return float(match.scores[index])
+
+
+def _locate_slice(
+    reference: dict[str, np.ndarray],
+    query: dict[str, np.ndarray],
+    weights: dict[str, float],
+    start: int,
+    length: int,
+    predicted: float,
+    radius: float,
+    ratio: float,
+    env_hz: float,
+) -> tuple[float, float] | None:
+    pieces = {}
+    for key, weight in weights.items():
+        if weight <= 0 or key not in query or key not in reference:
+            continue
+        piece = query[key][start : start + length]
+        if len(piece) < int(2 * env_hz):
+            return None
+        pieces[key] = piece
+    stretched = stretch_bands(pieces, ratio)
+    piece_len = len(next(iter(stretched.values())))
+    any_ref = next(iter(reference.values()))
+    center = int(round(predicted * env_hz))
+    rad = int(round(radius * env_hz))
+    left = max(0, center - rad)
+    right = min(len(any_ref), center + piece_len + rad)
+    if right - left < max(8, piece_len // 2):
+        return None
+    window = {key: values[left:right] for key, values in reference.items() if key in stretched}
+    min_overlap = max(8, int(piece_len * 0.6))
+    lags, scores = _combined_curve(window, stretched, weights, min_overlap)
+    if lags.size == 0:
+        return None
+    index = int(np.argmax(scores))
+    refined = _parabolic(scores, index)
+    lag = float(np.interp(refined, np.arange(len(lags)), lags.astype(np.float64)))
+    absolute = (left + lag) / env_hz
+    return absolute, float(scores[index])
+
+
+def _refine_anchors(
+    reference: dict[str, np.ndarray],
+    query: dict[str, np.ndarray],
+    weights: dict[str, float],
+    offset: float,
+    ratio: float,
+    env_hz: float,
+) -> tuple[float, float, float, float] | None:
+    any_query = next(iter(query.values()))
+    length = len(any_query)
+    seg = int(round(12.0 * env_hz))
+    if length < seg * 2 + int(4 * env_hz):
+        seg = max(int(4 * env_hz), length // 5)
+    if seg < int(3 * env_hz) or length < seg * 2:
+        return None
+    energy = np.zeros(length, dtype=np.float64)
+    for key, weight in weights.items():
+        energy += weight * np.abs(query[key])
+    cumulative = np.empty(length + 1, dtype=np.float64)
+    cumulative[0] = 0.0
+    np.cumsum(energy, out=cumulative[1:])
+
+    def best_start(region_lo: int, region_hi: int) -> int | None:
+        hi = min(region_hi, length - seg)
+        if hi <= region_lo:
+            return None
+        starts = np.arange(region_lo, hi, dtype=np.int64)
+        totals = cumulative[starts + seg] - cumulative[starts]
+        return int(starts[int(np.argmax(totals))])
+
+    first = best_start(0, int(length * 0.45))
+    second = best_start(int(length * 0.55), length)
+    if first is None or second is None or second <= first:
+        return None
+
+    def locate(start: int) -> tuple[float, float] | None:
+        external_t = start / env_hz
+        predicted = offset + ratio * external_t
+        drift = abs(ratio - 1.0) * external_t
+        radius = max(5.0, drift + 3.0)
+        return _locate_slice(
+            reference, query, weights, start, seg, predicted, radius, ratio, env_hz
+        )
+
+    left = locate(first)
+    right = locate(second)
+    if left is None or right is None:
+        return None
+    t1 = first / env_hz
+    t2 = second / env_hz
+    new_ratio = (right[0] - left[0]) / (t2 - t1)
+    if not (MIN_RATIO - 0.01 <= new_ratio <= MAX_RATIO + 0.01):
+        return None
+    new_ratio = snap_film_ratio(new_ratio, t2 - t1, tol_seconds=0.030)
+    new_offset = 0.5 * ((left[0] - new_ratio * t1) + (right[0] - new_ratio * t2))
+    return new_offset, new_ratio, left[1], right[1]
+
+
+def _support_ok(match: _RawMatch, weights: dict[str, float]) -> bool:
+    used = [key for key, weight in weights.items() if weight > 0]
+    strong = [key for key in used if match.band_scores.get(key, 0.0) >= MIN_SUPPORT_SCORE]
+    if len(used) >= 2:
+        return len(strong) >= 2
+    return match.score >= 0.55
+
+
+def _accepted(match: _RawMatch, weights: dict[str, float]) -> tuple[bool, str]:
+    if match.overlap_seconds < min(MIN_OVERLAP_S, 2.0):
+        return False, "重疊太短"
+    if match.score < MIN_SCORE:
+        return False, "分數不足"
+    if match.prominence < MIN_PROMINENCE:
+        return False, "主峰不夠突出"
+    if not _support_ok(match, weights):
+        return False, "只有單一頻帶重合"
+    if match.anchor_scores is None:
+        if match.score >= 0.62 and match.prominence >= 0.08:
+            return True, ""
+        return False, "兩段錨點對不上"
+    if min(match.anchor_scores) < MIN_ANCHOR_SCORE:
+        return False, "前後段錨點不一致"
+    return True, ""
+
+
+def align_features(
+    reference: dict[str, np.ndarray],
+    query: dict[str, np.ndarray],
+    speech_ref: np.ndarray | None,
+    speech_query: np.ndarray | None,
+    env_hz: float = ENV_HZ,
+    cancel: threading.Event | None = None,
+    on_ratio=None,
+) -> tuple[_RawMatch | None, dict[str, float]]:
+    weights = _adapt_weights(reference, query)
+    if not weights:
+        return None, {}
+    common = [key for key in weights if key in reference and key in query]
+    length = min(min(len(reference[key]), len(query[key])) for key in common)
+    reference = {key: reference[key][:length] for key in common}
+    query = {key: query[key][:length] for key in common}
+    if speech_ref is not None:
+        speech_ref = speech_ref[:length]
+    if speech_query is not None:
+        speech_query = speech_query[:length]
+    ratios = _candidate_ratios()
+    best: _RawMatch | None = None
+    for index, ratio in enumerate(ratios):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if on_ratio is not None:
+            on_ratio(index, len(ratios), ratio)
+        match = _match_ratio(reference, query, speech_ref, speech_query, weights, ratio, env_hz)
+        if match is not None and (best is None or match.score > best.score):
+            best = match
+    if best is None:
+        return None, weights
+    for ratio in _polish_ratios(best.ratio):
+        if abs(ratio - best.ratio) < 1e-8:
+            continue
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        match = _match_ratio(reference, query, speech_ref, speech_query, weights, ratio, env_hz)
+        if match is not None and match.score > best.score:
+            best = match
+    if best.score < 0.18:
+        return best, weights
+    refined = _refine_anchors(reference, query, weights, best.offset, best.ratio, env_hz)
+    if refined is None:
+        return best, weights
+    new_offset, new_ratio, anchor_a, anchor_b = refined
+    best.anchor_scores = (anchor_a, anchor_b)
+    checked = _match_ratio(reference, query, speech_ref, speech_query, weights, new_ratio, env_hz)
+    if checked is None:
+        return best, weights
+    local = _score_near(checked, new_offset, env_hz)
+    if local + 0.03 >= checked.score and local + 0.05 >= best.score:
+        checked.offset = new_offset
+        checked.score = local
+        checked.anchor_scores = (anchor_a, anchor_b)
+        lag_i = int(np.round(new_offset * env_hz))
+        stretched = stretch_bands(query, new_ratio)
+        checked.band_scores = {
+            key: pearson_at(reference[key], stretched[key], lag_i) for key in weights
+        }
+        if speech_ref is not None and speech_query is not None:
+            speech = stretch_bands({"speech": speech_query}, new_ratio)["speech"]
+            checked.speech_score = pearson_at(speech_ref, speech, lag_i)
+        checked.overlap_seconds = _overlap_seconds(
+            len(next(iter(reference.values()))),
+            len(next(iter(stretched.values()))),
+            new_offset * env_hz,
+            env_hz,
+        )
+        return checked, weights
+    return best, weights
+
+
+def _result_from_match(
+    match: _RawMatch | None,
+    weights: dict[str, float],
+    window_seconds: float,
+    track_id: int,
+) -> AlignResult:
+    if match is None:
+        delay_ms, num, den, sync = sync_argument(track_id, 0.0, 1.0)
+        return AlignResult(
+            offset=0.0,
+            ratio=1.0,
+            score=0.0,
+            prominence=0.0,
+            window_seconds=window_seconds,
+            accepted=False,
+            overlap_seconds=0.0,
+            band_scores={},
+            speech_score=None,
+            delay_ms=delay_ms,
+            ratio_num=num,
+            ratio_den=den,
+            sync=sync,
+            notes=[],
+            reason="沒有可用的背景聲",
+        )
+    ok, reason = _accepted(match, weights)
+    result = AlignResult(
+        offset=float(match.offset),
+        ratio=float(match.ratio),
+        score=float(match.score),
+        prominence=float(match.prominence),
+        window_seconds=window_seconds,
+        accepted=ok,
+        overlap_seconds=float(match.overlap_seconds),
+        band_scores={key: float(value) for key, value in match.band_scores.items()},
+        speech_score=None if match.speech_score is None else float(match.speech_score),
+        delay_ms=0,
+        ratio_num=1,
+        ratio_den=1,
+        sync="",
+        notes=[],
+        anchor_scores=match.anchor_scores,
+        reason=reason,
+    )
+    return _fill_sync(result, track_id)
+
+
+def align_arrays(
+    mkv_pcm: np.ndarray,
+    ext_pcm: np.ndarray,
+    *,
+    track_id: int = 0,
+    cancel: threading.Event | None = None,
+    on_ratio=None,
+) -> AlignResult:
+    mkv_bands, mkv_speech = extract_features(mkv_pcm)
+    ext_bands, ext_speech = extract_features(ext_pcm)
+    window = min(len(mkv_pcm), len(ext_pcm)) / SAMPLE_RATE
+    match, weights = align_features(
+        mkv_bands,
+        ext_bands,
+        mkv_speech,
+        ext_speech,
+        ENV_HZ,
+        cancel=cancel,
+        on_ratio=on_ratio,
+    )
+    return _result_from_match(match, weights, window, track_id)
+
+
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def probe_media_duration(ffmpeg: str, path: Path) -> float | None:
+    """當 mkvmerge 未提供容器長度（如 .wav/.mp3/.ac3）時，用 ffmpeg 檔頭快速取得秒數。"""
+    resolved = str(Path(ffmpeg)) if Path(ffmpeg).is_file() else (which(ffmpeg) or "")
+    if not resolved:
+        return None
+    try:
+        proc = subprocess.run(
+            [resolved, "-hide_banner", "-i", str(path)],
+            capture_output=True,
+            timeout=15,
+            creationflags=no_window_flags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    stderr = proc.stderr.decode("utf-8", "replace")
+    match = _DURATION_RE.search(stderr)
+    if not match:
+        return None
+    hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
+    total = hours * 3600.0 + minutes * 60.0 + seconds
+    return total if total > 0 else None
+
+
+def plan_checkpoints(
+    ext_duration: float | None,
+    movie_duration: float | None,
+    offset: float,
+    ratio: float,
+) -> list[tuple[str, float, float]]:
+    """規劃頭、中、尾多點取樣位置：(標籤, 外部起始秒, 取樣長度秒)。"""
+    safe_ratio = max(float(ratio), 0.5)
+    candidates: list[float] = []
+    if ext_duration is not None and ext_duration > 0:
+        candidates.append(float(ext_duration))
+    if movie_duration is not None and movie_duration > 0:
+        est_ext = (float(movie_duration) - float(offset)) / safe_ratio
+        if est_ext > 0:
+            candidates.append(est_ext)
+    if not candidates:
+        return []
+    usable_end = min(candidates)
+    lo_ext = max(0.0, -float(offset) / safe_ratio)
+    usable_span = usable_end - lo_ext
+    if usable_span < 75.0:
+        return []
+    probe_len = min(45.0, max(20.0, usable_span * 0.18))
+    hi_ext = usable_end - probe_len
+    if hi_ext - lo_ext < 35.0:
+        return []
+    if usable_span < 360.0:
+        specs = (("頭段", 0.05), ("中段", 0.50), ("尾段", 0.92))
+    elif usable_span < 1800.0:
+        specs = (("頭段", 0.04), ("前中", 0.27), ("中段", 0.50), ("後中", 0.73), ("尾段", 0.92))
+    else:
+        specs = (
+            ("頭段", 0.03),
+            ("前段", 0.21),
+            ("中前", 0.39),
+            ("中後", 0.58),
+            ("後段", 0.76),
+            ("尾段", 0.92),
+        )
+    return [(label, lo_ext + frac * (hi_ext - lo_ext), probe_len) for label, frac in specs]
+
+
+def _measure_checkpoint_pcm(
+    mkv_slice: np.ndarray,
+    mkv_start_s: float,
+    ext_slice: np.ndarray,
+    ext_start_s: float,
+    cur_ratio: float,
+    label: str,
+) -> CheckpointResult | None:
+    if len(mkv_slice) < SAMPLE_RATE * 6 or len(ext_slice) < SAMPLE_RATE * 6:
+        return None
+    mkv_bands, _ = extract_features(mkv_slice)
+    ext_bands, _ = extract_features(ext_slice)
+    weights = _adapt_weights(mkv_bands, ext_bands)
+    if not weights:
+        return None
+    common = [k for k in weights if k in mkv_bands and k in ext_bands]
+    if not common:
+        return None
+    mkv_bands = {k: mkv_bands[k] for k in common}
+    ext_bands = {k: ext_bands[k] for k in common}
+    ext_frames = len(next(iter(ext_bands.values())))
+    if ext_frames < int(4 * ENV_HZ):
+        return None
+
+    def try_ratio(r: float) -> tuple[float, float, float, float] | None:
+        stretched = stretch_bands(ext_bands, r)
+        qry_len = len(next(iter(stretched.values())))
+        ref_len = len(next(iter(mkv_bands.values())))
+        min_ov = max(int(4 * ENV_HZ), min(int(qry_len * 0.65), ref_len // 2))
+        lags, scores = _combined_curve(mkv_bands, stretched, weights, min_ov)
+        if lags.size == 0:
+            return None
+        lag, sc, prom, _ = _peak(lags, scores, ENV_HZ)
+        return lag, sc, prom, r
+
+    best_try = try_ratio(cur_ratio)
+    if best_try is None or best_try[1] < 0.32:
+        for r_cand in _FILM_RATIOS:
+            if abs(r_cand - cur_ratio) < 1e-5:
+                continue
+            cand = try_ratio(r_cand)
+            if cand is not None and (best_try is None or cand[1] > best_try[1]):
+                best_try = cand
+
+    if best_try is None:
+        return None
+    lag, score, prominence, used_ratio = best_try
+    if score < 0.25 or prominence < 0.035:
+        return None
+
+    ext_len_s = ext_frames / ENV_HZ
+    delta_s = lag / ENV_HZ
+    ext_mid = ext_start_s + 0.5 * ext_len_s
+    mkv_mid = mkv_start_s + delta_s + 0.5 * ext_len_s * used_ratio
+    return CheckpointResult(label=label, ext_time=float(ext_mid), mkv_time=float(mkv_mid), score=float(score))
+
+
+def _fit_checkpoints(
+    points: list[CheckpointResult],
+    inlier_tol_s: float = 0.120,
+) -> tuple[float, float, list[bool], float, bool] | None:
+    """對多點 (ext_time, mkv_time) 做抗離群值線性擬合與幀率比吸附。"""
+    n = len(points)
+    if n < 2:
+        return None
+    xs = np.array([p.ext_time for p in points], dtype=np.float64)
+    ys = np.array([p.mkv_time for p in points], dtype=np.float64)
+    ws = np.array([max(p.score, 0.1) ** 2 for p in points], dtype=np.float64)
+    if float(np.max(xs) - np.min(xs)) < 30.0:
+        return None
+
+    best_mask: np.ndarray | None = None
+    best_weight_sum = -1.0
+    best_err = float("inf")
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = xs[j] - xs[i]
+            if dx < 30.0:
+                continue
+            slope = (ys[j] - ys[i]) / dx
+            if not (MIN_RATIO - 0.01 <= slope <= MAX_RATIO + 0.01):
+                continue
+            intercept = ys[i] - slope * xs[i]
+            res = np.abs(ys - (intercept + slope * xs))
+            mask = res <= inlier_tol_s
+            if int(np.sum(mask)) < 2:
+                continue
+            w_sum = float(np.sum(ws[mask]))
+            mse = float(np.sum(ws[mask] * (res[mask] ** 2))) / max(w_sum, 1e-9)
+            if w_sum > best_weight_sum + 1e-6 or (abs(w_sum - best_weight_sum) <= 1e-6 and mse < best_err):
+                best_weight_sum = w_sum
+                best_err = mse
+                best_mask = mask
+
+    cut_mismatch = False
+    if best_mask is None:
+        # 所有點對都無法落在 120ms 內（例如影片中段有增減剪輯片段），改對全點做加權擬合並標記剪輯差異
+        best_mask = np.ones(n, dtype=bool)
+        cut_mismatch = True
+
+    in_x = xs[best_mask]
+    in_y = ys[best_mask]
+    in_w = ws[best_mask]
+    in_span = float(np.max(in_x) - np.min(in_x))
+    if in_span < 30.0:
+        return None
+
+    w_total = float(np.sum(in_w))
+    mean_x = float(np.sum(in_w * in_x)) / w_total
+    mean_y = float(np.sum(in_w * in_y)) / w_total
+    denom = float(np.sum(in_w * ((in_x - mean_x) ** 2)))
+    if denom <= 1e-9:
+        return None
+    raw_ratio = float(np.sum(in_w * (in_x - mean_x) * (in_y - mean_y))) / denom
+    if not (MIN_RATIO - 0.01 <= raw_ratio <= MAX_RATIO + 0.01):
+        return None
+
+    final_ratio = snap_film_ratio(raw_ratio, in_span, tol_seconds=0.030)
+    final_offset = mean_y - final_ratio * mean_x
+
+    all_res_s = ys - (final_offset + final_ratio * xs)
+    final_mask = np.abs(all_res_s) <= inlier_tol_s
+    if int(np.sum(final_mask)) < 2:
+        final_mask = best_mask
+
+    for idx, p in enumerate(points):
+        p.residual_ms = float(all_res_s[idx] * 1000.0)
+        p.inlier = bool(final_mask[idx])
+        if not p.inlier and p.score >= 0.38 and abs(p.residual_ms) > 180.0:
+            cut_mismatch = True
+
+    inlier_res_ms = [abs(p.residual_ms) for p in points if p.inlier]
+    max_drift_ms = max(inlier_res_ms) if inlier_res_ms else float(np.max(np.abs(all_res_s)) * 1000.0)
+    return float(final_offset), float(final_ratio), [bool(v) for v in final_mask], float(max_drift_ms), cut_mismatch
+
+
+def _apply_checkpoint_fit(result: AlignResult, matched: list[CheckpointResult], track_id: int) -> AlignResult:
+    result.checkpoints = matched
+    fitted = _fit_checkpoints(matched)
+    if fitted is None:
+        return _fill_sync(result, track_id)
+    new_offset, new_ratio, _mask, max_drift_ms, cut_mismatch = fitted
+    inliers = [p for p in matched if p.inlier]
+    span_min = (max(p.ext_time for p in inliers) - min(p.ext_time for p in inliers)) / 60.0 if len(inliers) >= 2 else 0.0
+    result.offset = new_offset
+    result.ratio = new_ratio
+    result.max_drift_ms = max_drift_ms
+    result.cut_mismatch = cut_mismatch
+    result.notes.append(
+        f"頭中尾多點校正（{len(inliers)}/{len(matched)} 點吻合，跨度 {span_min:.1f} 分鐘，最大殘差 {max_drift_ms:.0f} ms）。"
+    )
+    if cut_mismatch:
+        result.notes.append("注意：部分區間殘差超過 180 ms，兩邊可能有剪輯版本差異（增減片段或過場長短不同）。")
+    return _fill_sync(result, track_id)
+
+
+def align_progressive_pcm(
+    mkv_pcm: np.ndarray,
+    ext_pcm: np.ndarray,
+    *,
+    windows: list[float] | None = None,
+    track_id: int = 0,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    mkv_dur = len(mkv_pcm) / SAMPLE_RATE
+    ext_dur = len(ext_pcm) / SAMPLE_RATE
+    duration = min(mkv_dur, ext_dur)
+    steps = list(windows) if windows is not None else plan_windows(duration)
+    notes: list[str] = []
+    best: AlignResult | None = None
+    total = max(1, len(steps))
+    for index, window in enumerate(steps):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        label = window_label(window)
+        if on_status is not None:
+            on_status(int(index / total * 75), f"正在比對{label}", True)
+
+        def on_ratio(ratio_index: int, ratio_count: int, ratio: float, _index=index, _label=label) -> None:
+            if on_status is None:
+                return
+            frac = (_index + (ratio_index + 1) / max(1, ratio_count)) / total
+            on_status(int(min(75, frac * 75)), f"正在比對{_label}，速率 {ratio:.4f}", False)
+
+        count = int(round(window * SAMPLE_RATE))
+        mkv_part = mkv_pcm[:count]
+        ext_part = ext_pcm[:count]
+        got = min(len(mkv_part), len(ext_part)) / SAMPLE_RATE
+        if got < 2:
+            notes.append(f"{label}太短，無法對齊。")
+            continue
+        result = align_arrays(
+            mkv_part,
+            ext_part,
+            track_id=track_id,
+            cancel=cancel,
+            on_ratio=on_ratio,
+        )
+        result.window_seconds = got
+        if result.accepted:
+            if notes:
+                result.notes = notes + [f"{label}對上了。"]
+            else:
+                result.notes = [f"使用{label}對齊。"]
+            checkpoints = plan_checkpoints(ext_dur, mkv_dur, result.offset, result.ratio)
+            if checkpoints:
+                cur_offset, cur_ratio = result.offset, result.ratio
+                matched: list[CheckpointResult] = []
+                margin = 22.0
+                for cp_idx, (cp_label, ext_start, probe_len) in enumerate(checkpoints):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    if on_status is not None:
+                        pct = 78 + int((cp_idx + 1) / len(checkpoints) * 20)
+                        on_status(pct, f"正在檢查{cp_label}（{_clock(ext_start).split('.')[0]}）", False)
+                    pred_mkv = cur_offset + cur_ratio * ext_start
+                    mkv_start = max(0.0, pred_mkv - margin)
+                    mkv_len = probe_len * cur_ratio + 2.0 * margin
+                    e0 = int(round(ext_start * SAMPLE_RATE))
+                    e1 = int(round((ext_start + probe_len) * SAMPLE_RATE))
+                    m0 = int(round(mkv_start * SAMPLE_RATE))
+                    m1 = int(round((mkv_start + mkv_len) * SAMPLE_RATE))
+                    cp = _measure_checkpoint_pcm(
+                        mkv_pcm[m0:m1], mkv_start, ext_pcm[e0:e1], ext_start, cur_ratio, cp_label
+                    )
+                    if cp is not None:
+                        matched.append(cp)
+                        interim = _fit_checkpoints(matched)
+                        if interim is not None:
+                            cur_offset, cur_ratio = interim[0], interim[1]
+                if len(matched) >= 2:
+                    result = _apply_checkpoint_fit(result, matched, track_id)
+            return _fill_sync(result, track_id)
+        if index + 1 < len(steps):
+            nxt = window_label(steps[index + 1])
+            notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}），改比對{nxt}。")
+        else:
+            notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}）。")
+        best = result
+        if got + 0.75 < window:
+            break
+    if best is None:
+        raise AlignError("音訊太短，無法對齊")
+    best.accepted = False
+    best.notes = notes
+    return _fill_sync(best, track_id)
+
+
+def _decode_pcm(
+    ffmpeg: str,
+    path: Path,
+    *,
+    duration: float,
+    audio_index: int,
+    cancel: threading.Event | None,
+    start: float = 0.0,
+) -> np.ndarray:
+    if not Path(ffmpeg).is_file() and which(ffmpeg) is None:
+        raise AlignError(f"找不到 ffmpeg：{ffmpeg}")
+    cmd = [ffmpeg, "-v", "error"]
+    if start > 0.0005:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend([
+        "-i", str(path),
+        "-t", f"{duration:.3f}",
+        "-map", f"0:a:{audio_index}",
+        "-ac", "2",
+        "-ar", str(SAMPLE_RATE),
+        "-f", "f32le",
+        "pipe:1",
+    ])
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        creationflags=no_window_flags(),
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    err_box: list[bytes] = []
+
+    def drain() -> None:
+        err_box.append(proc.stderr.read())
+
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    chunks: list[bytes] = []
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                raise Cancelled()
+            block = proc.stdout.read(1 << 20)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        if proc.poll() is None and cancel is not None and cancel.is_set():
+            proc.kill()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        drainer.join(timeout=5)
+        _close_pipes(proc)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    code = proc.returncode
+    raw = b"".join(chunks)
+    if code not in {0, None} and len(raw) < SAMPLE_RATE:
+        err = b"".join(err_box).decode("utf-8", "replace").strip()
+        raise AlignError(err or f"ffmpeg 結束碼 {code}")
+    if len(raw) < 8:
+        err = b"".join(err_box).decode("utf-8", "replace").strip()
+        raise AlignError(err or "ffmpeg 沒有解出音訊")
+    samples = np.frombuffer(raw, dtype=np.float32)
+    usable = samples.size // 2 * 2
+    return np.array(samples[:usable].reshape(-1, 2), dtype=np.float32, copy=True)
+
+
+def _verify_checkpoints_files(
+    result: AlignResult,
+    *,
+    ffmpeg: str,
+    movie: Path,
+    movie_audio_index: int,
+    external: Path,
+    external_audio_index: int,
+    external_track_id: int,
+    movie_duration: float | None,
+    external_duration: float | None,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, movie)
+    e_dur = external_duration if (external_duration and external_duration > 0) else probe_media_duration(ffmpeg, external)
+    checkpoints = plan_checkpoints(e_dur, m_dur, result.offset, result.ratio)
+    if not checkpoints:
+        return _fill_sync(result, external_track_id)
+
+    if on_status is not None:
+        on_status(76, f"初步對齊完成，正在抽樣頭、中、尾共 {len(checkpoints)} 點做全長校正…", True)
+
+    cur_offset = result.offset
+    cur_ratio = result.ratio
+    matched: list[CheckpointResult] = []
+    margin = 22.0
+    for idx, (cp_label, ext_start, probe_len) in enumerate(checkpoints):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if on_status is not None:
+            pct = 78 + int((idx + 1) / len(checkpoints) * 20)
+            on_status(pct, f"正在檢查{cp_label}（{_clock(ext_start).split('.')[0]}）", False)
+        pred_mkv = cur_offset + cur_ratio * ext_start
+        mkv_start = max(0.0, pred_mkv - margin)
+        mkv_len = probe_len * cur_ratio + 2.0 * margin
+        try:
+            ext_slice = _decode_pcm(
+                ffmpeg,
+                external,
+                start=ext_start,
+                duration=probe_len,
+                audio_index=external_audio_index,
+                cancel=cancel,
+            )
+            mkv_slice = _decode_pcm(
+                ffmpeg,
+                movie,
+                start=mkv_start,
+                duration=mkv_len,
+                audio_index=movie_audio_index,
+                cancel=cancel,
+            )
+        except AlignError:
+            continue
+        cp = _measure_checkpoint_pcm(mkv_slice, mkv_start, ext_slice, ext_start, cur_ratio, cp_label)
+        if cp is not None:
+            matched.append(cp)
+            interim = _fit_checkpoints(matched)
+            if interim is not None:
+                cur_offset, cur_ratio = interim[0], interim[1]
+
+    if len(matched) >= 2:
+        return _apply_checkpoint_fit(result, matched, external_track_id)
+    result.checkpoints = matched
+    return _fill_sync(result, external_track_id)
+
+
+def align_files(
+    movie: Path,
+    movie_track: AudioTrack,
+    external: Path,
+    external_track: AudioTrack,
+    *,
+    ffmpeg: str,
+    movie_duration: float | None = None,
+    external_duration: float | None = None,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, Path(movie))
+    e_dur = (
+        external_duration
+        if (external_duration and external_duration > 0)
+        else probe_media_duration(ffmpeg, Path(external))
+    )
+    known = [value for value in (m_dur, e_dur) if value and value > 0]
+    windows = plan_windows(min(known) if known else None)
+    notes: list[str] = []
+    best: AlignResult | None = None
+    total = len(windows)
+    for index, window in enumerate(windows):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        label = window_label(window)
+        if on_status is not None:
+            on_status(int(index / max(1, total) * 72), f"解碼並比對{label}", True)
+
+        def on_ratio(ratio_index: int, ratio_count: int, ratio: float, _index=index, _label=label) -> None:
+            if on_status is None:
+                return
+            frac = (_index + (ratio_index + 1) / max(1, ratio_count)) / total
+            on_status(int(min(74, frac * 74)), f"正在比對{_label}，速率 {ratio:.4f}", False)
+
+        mkv_pcm = _decode_pcm(
+            ffmpeg, Path(movie), duration=window, audio_index=movie_track.ffmpeg_index, cancel=cancel
+        )
+        ext_pcm = _decode_pcm(
+            ffmpeg,
+            Path(external),
+            duration=window,
+            audio_index=external_track.ffmpeg_index,
+            cancel=cancel,
+        )
+        got = min(len(mkv_pcm), len(ext_pcm)) / SAMPLE_RATE
+        result = align_arrays(
+            mkv_pcm,
+            ext_pcm,
+            track_id=external_track.track_id,
+            cancel=cancel,
+            on_ratio=on_ratio,
+        )
+        result.window_seconds = got
+        if result.accepted:
+            if notes:
+                result.notes = notes + [f"{label}對上了。"]
+            else:
+                result.notes = [f"使用{label}對齊。"]
+            return _verify_checkpoints_files(
+                result,
+                ffmpeg=ffmpeg,
+                movie=Path(movie),
+                movie_audio_index=movie_track.ffmpeg_index,
+                external=Path(external),
+                external_audio_index=external_track.ffmpeg_index,
+                external_track_id=external_track.track_id,
+                movie_duration=m_dur,
+                external_duration=e_dur,
+                on_status=on_status,
+                cancel=cancel,
+            )
+        if index + 1 < len(windows) and got + 0.75 >= window:
+            nxt = window_label(windows[index + 1])
+            notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}），改比對{nxt}。")
+            best = result
+            continue
+        notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}）。")
+        best = result
+        best.notes = list(notes)
+        best.accepted = False
+        return _fill_sync(best, external_track.track_id)
+    if best is None:
+        raise AlignError("音訊太短，無法對齊")
+    best.notes = notes
+    best.accepted = False
+    return _fill_sync(best, external_track.track_id)
+
+
+def build_output_path(movie: Path, suffix: str = "_aligned") -> Path:
+    suffix = validate_suffix(suffix)
+    parent = movie.parent
+    stem = movie.stem
+    candidate = parent / f"{stem}{suffix}.mkv"
+    number = 2
+    movie_resolved = movie.resolve()
+    while candidate.exists() or _same_file(candidate, movie_resolved):
+        candidate = parent / f"{stem}{suffix} ({number}).mkv"
+        number += 1
+        if number > 10000:
+            raise AlignError("找不到可用的輸出檔名")
+    return candidate
+
+
+def _same_file(candidate: Path, movie_resolved: Path) -> bool:
+    try:
+        return os.path.normcase(str(candidate.resolve())) == os.path.normcase(str(movie_resolved))
+    except OSError:
+        return False
+
+
+def build_mux_command(
+    mkvmerge: str,
+    movie: Path,
+    external: Path | None = None,
+    external_track_id: int | None = None,
+    offset: float = 0.0,
+    ratio: float = 1.0,
+    output: Path | None = None,
+    movie_track_names: dict[int, str] | None = None,
+    external_track_name: str | None = None,
+    movie_tracks: list[TrackInfo] | None = None,
+    external_language: str | None = None,
+) -> list[str]:
+    if output is None:
+        raise AlignError("未指定輸出路徑")
+    movie_path = Path(movie)
+    output_path = Path(output)
+    if _same_file(output_path, movie_path.resolve()):
+        raise AlignError("輸出不能覆蓋原始 MKV")
+    external_path: Path | None = None
+    if external is not None:
+        external_path = Path(external)
+        if _same_file(output_path, external_path.resolve()):
+            raise AlignError("輸出不能覆蓋外部音軌")
+        if external_track_id is None:
+            raise AlignError("未指定外部音軌 ID")
+
+    kept_ids_set: set[int] | None = None
+    if movie_tracks is not None:
+        kept_movie = [t for t in movie_tracks if t.keep]
+        if not kept_movie and external_path is None:
+            raise AlignError("沒有要保留的軌道")
+        unknown = [t for t in movie_tracks if not t.keep and t.type not in _KNOWN_TYPES]
+        if unknown:
+            kinds = "、".join(sorted({t.type or "未知" for t in unknown}))
+            raise AlignError(f"無法排除這類軌道：{kinds}")
+        kept_ids_set = {t.id for t in kept_movie}
+
+    args = [
+        mkvmerge,
+        "--ui-language", "en",
+        "--output-charset", "UTF-8",
+        "-o", str(output_path),
+    ]
+
+    if movie_tracks is not None:
+        order_parts: list[str] = []
+        ext_inserted = False
+        for t in movie_tracks:
+            if not t.keep:
+                continue
+            if (
+                not ext_inserted
+                and external_path is not None
+                and external_track_id is not None
+                and t.type not in {"video", "audio"}
+            ):
+                order_parts.append(f"1:{external_track_id}")
+                ext_inserted = True
+            order_parts.append(f"0:{t.id}")
+        if not ext_inserted and external_path is not None and external_track_id is not None:
+            order_parts.append(f"1:{external_track_id}")
+        if order_parts:
+            args.extend(["--track-order", ",".join(order_parts)])
+
+        kept_audio = [t for t in movie_tracks if t.type == "audio" and t.keep]
+        if kept_audio and not any(t.default for t in kept_audio):
+            args.extend(["--default-track-flag", f"{kept_audio[0].id}:yes"])
+
+        for kind, keep_flag, none_flag in _TRACK_FLAGS:
+            group = [t for t in movie_tracks if t.type == kind]
+            if not group:
+                continue
+            group_kept = [str(t.id) for t in group if t.keep]
+            if len(group_kept) == len(group):
+                continue
+            if not group_kept:
+                args.append(none_flag)
+            else:
+                args.extend([keep_flag, ",".join(group_kept)])
+
+    if movie_track_names:
+        for track_id, name in sorted(movie_track_names.items()):
+            if kept_ids_set is not None and track_id not in kept_ids_set:
+                continue
+            args.extend(["--track-name", f"{track_id}:{name}"])
+
+    args.append(str(movie_path))
+
+    if external_path is not None and external_track_id is not None:
+        _delay_ms, _num, _den, sync = sync_argument(external_track_id, offset, ratio)
+        if movie_tracks is not None and not any(t.type == "audio" and t.keep for t in movie_tracks):
+            args.extend(["--default-track-flag", f"{external_track_id}:yes"])
+        if external_language:
+            args.extend(["--language", f"{external_track_id}:{external_language}"])
+        if external_track_name is not None:
+            args.extend(["--track-name", f"{external_track_id}:{external_track_name}"])
+        args.extend([
+            "--sync", sync,
+            "--audio-tracks", str(external_track_id),
+            "--no-video",
+            "--no-subtitles",
+            "--no-chapters",
+            "--no-attachments",
+            "--no-buttons",
+            "--no-global-tags",
+            str(external_path),
+        ])
+
+    return args
+
+
+def parse_progress(line: str) -> int | None:
+    match = _PROGRESS.search(line)
+    if not match:
+        return None
+    value = int(match.group(1))
+    if value > 100:
+        return None
+    return value
+
+
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is None:
+            continue
+        try:
+            pipe.close()
+        except OSError:
+            continue
+
+
+def run_mkvmerge(args: list[str], on_line=None, cancel: threading.Event | None = None) -> str:
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        creationflags=no_window_flags(),
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    code = 1
+    try:
+        for raw in proc.stdout:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                raise Cancelled()
+            line = raw.decode("utf-8", "replace").rstrip()
+            lines.append(line)
+            if on_line is not None:
+                on_line(line)
+        code = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        _close_pipes(proc)
+    if code != 0:
+        tail = "\n".join(lines[-12:])
+        raise AlignError(tail or f"mkvmerge 結束碼 {code}")
+    return "\n".join(lines)
+
+
+def quote_command(args: list[str]) -> str:
+    parts = []
+    for arg in args:
+        text = str(arg)
+        if text == "" or any(ch.isspace() for ch in text) or '"' in text:
+            parts.append('"' + text.replace('"', '\\"') + '"')
+        else:
+            parts.append(text)
+    return " ".join(parts)
