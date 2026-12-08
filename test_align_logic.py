@@ -14,7 +14,9 @@ import align_logic
 from align_logic import (
     SAMPLE_RATE,
     AlignError,
+    AlignSegment,
     AudioTrack,
+    CheckpointResult,
     apply_preset_rule,
     assign_dropped_files,
     align_arrays,
@@ -24,12 +26,21 @@ from align_logic import (
     build_output_path,
     find_ffmpeg,
     find_mkvmerge,
+    hard_span_length,
+    build_anchor_segments,
+    checkpoint_summary_text,
     identify_media,
+    map_ext_time,
+    map_packet_ms,
+    walk_locked_points,
     no_window_flags,
     pearson_xcorr,
+    lift_sample_offset,
     plan_windows,
     probe_tool,
+    render_aligned_external,
     ratio_fraction,
+    sample_range_label,
     sync_argument,
     validate_suffix,
     window_label,
@@ -161,6 +172,23 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(window_label(300), "前 5 分鐘")
         self.assertEqual(window_label(900), "前 15 分鐘")
 
+    def test_custom_start_and_interval(self) -> None:
+        self.assertAlmostEqual(lift_sample_offset(0.2, 25 / 24, 300, 0), 300.2)
+        self.assertAlmostEqual(lift_sample_offset(0, 25 / 24, 300, 300), 300 * (1 - 25 / 24))
+        self.assertEqual(plan_windows(400, [600]), [400.0])
+        self.assertEqual(plan_windows(400, [60, 600]), [60.0, 400.0])
+        self.assertEqual(plan_windows(None, [600]), [600.0])
+        self.assertEqual(sample_range_label(300, 0, 0), "前 5 分鐘")
+        self.assertEqual(sample_range_label(600, 300, 0), "參考 5:00、外部 0:00 之後的 10 分鐘")
+        self.assertEqual(sample_range_label(90, 330, 330), "5:30 之後的 1 分 30 秒")
+        self.assertEqual(sample_range_label(5400, 0, 0, full_span=True), "艱困比對整段 90 分鐘")
+        self.assertEqual(
+            sample_range_label(5700, 300, 0, full_span=True),
+            "艱困比對，參考 5:00、外部 0:00 之後的整段 95 分鐘",
+        )
+        self.assertEqual(hard_span_length(7200, 7000), 7000.0)
+        self.assertEqual(hard_span_length(None, None), 24.0 * 3600.0)
+
     def test_ratio_fraction_and_sync(self) -> None:
         self.assertEqual(ratio_fraction(1.0), (1, 1))
         self.assertEqual(ratio_fraction(25 / 24), (25, 24))
@@ -257,6 +285,167 @@ class PlanTests(unittest.TestCase):
             missing = assign_dropped_files([root / "nope.mkv"])
             self.assertIsNone(missing.movie)
             self.assertEqual(missing.ignored, [root / "nope.mkv"])
+
+
+def _anchor(label: str, ext: float, mkv: float, score: float = 0.8) -> CheckpointResult:
+    return CheckpointResult(label, ext, mkv, score)
+
+
+class AnchorTests(unittest.TestCase):
+    def test_different_ratio_between_anchors(self) -> None:
+        points = [
+            _anchor("a", 120, 121.0),
+            _anchor("b", 720, 721.0),
+            _anchor("c", 1320, 1331.0),
+        ]
+        segments, piecewise = build_anchor_segments(points, offset=1.0, ratio=1.0, ext_duration=1400)
+        self.assertTrue(piecewise)
+        self.assertGreaterEqual(len(segments), 2)
+        self.assertAlmostEqual(map_ext_time(segments, 120), 121.0, delta=0.03)
+        self.assertAlmostEqual(map_ext_time(segments, 720), 721.0, delta=0.03)
+        self.assertAlmostEqual(map_ext_time(segments, 1320), 1331.0, delta=0.03)
+        self.assertGreater(max(seg.ratio for seg in segments) - min(seg.ratio for seg in segments), 0.01)
+        mapped = map_packet_ms([0, 1000, 2000, 2000, 3000], segments)
+        self.assertEqual(mapped, sorted(mapped))
+        self.assertGreater(mapped[-1], mapped[0])
+
+    def test_one_ratio_stays_a_single_sync(self) -> None:
+        ratio = 1.0028
+        offset = 1.4
+        points = [
+            _anchor("a", 30, offset + ratio * 30),
+            _anchor("b", 110, offset + ratio * 110),
+            _anchor("c", 210, offset + ratio * 210),
+        ]
+        _segments, piecewise = build_anchor_segments(points, offset=offset, ratio=ratio, ext_duration=240)
+        self.assertFalse(piecewise)
+
+    def test_cut_restarts_offset_at_next_anchor(self) -> None:
+        points = [
+            _anchor("a", 100, 101.0),
+            _anchor("b", 400, 401.0),
+            _anchor("c", 700, 721.0),
+        ]
+        segments, piecewise = build_anchor_segments(points, offset=1.0, ratio=1.0, ext_duration=800)
+        self.assertTrue(piecewise)
+        self.assertAlmostEqual(map_ext_time(segments, 400), 401.0, delta=0.03)
+        self.assertAlmostEqual(map_ext_time(segments, 700), 721.0, delta=0.03)
+        self.assertTrue(any(seg.cut for seg in segments))
+        self.assertLess(max(seg.ratio for seg in segments), 1.05)
+
+
+def _walk_result(points, segments, piecewise, offset, ratio):
+    return align_logic.AlignResult(
+        offset=offset,
+        ratio=ratio,
+        score=0.8,
+        prominence=0.2,
+        window_seconds=60.0,
+        accepted=True,
+        overlap_seconds=60.0,
+        band_scores={},
+        speech_score=None,
+        delay_ms=0,
+        ratio_num=1,
+        ratio_den=1,
+        sync="",
+        notes=[],
+        checkpoints=points,
+        segments=segments if piecewise else [],
+        piecewise=piecewise,
+    )
+
+
+class WalkTests(unittest.TestCase):
+    def test_three_points_inside_40ms_stay_one_line(self) -> None:
+        offset, ratio = 1.4, 1.0028
+        times = [20.0, 70.0, 120.0, 170.0, 220.0]
+
+        def measure(ext_time, _offset, _ratio, label):
+            return CheckpointResult(label, ext_time, offset + ratio * ext_time, 0.8)
+
+        fit = walk_locked_points(times, measure, offset=0.2, ratio=1.0, ext_duration=240.0)
+        self.assertTrue(fit.locked)
+        self.assertFalse(fit.piecewise)
+        self.assertGreaterEqual(sum(1 for point in fit.points if point.label.startswith("鎖定")), 3)
+        for moment in (10.0, 110.0, 210.0):
+            predicted = fit.offset + fit.ratio * moment
+            self.assertLess(abs(predicted - (offset + ratio * moment)), 0.040)
+        text = checkpoint_summary_text(_walk_result(fit.points, fit.segments, fit.piecewise, fit.offset, fit.ratio))
+        self.assertIn("共同音效錨點", text)
+        self.assertIn("40ms", text)
+        self.assertNotIn("多區段", text)
+
+    def test_walk_relocks_three_points_after_40ms(self) -> None:
+        def picture(ext_time: float) -> float:
+            if ext_time < 100.0:
+                return 2.0 + ext_time
+            return 2.5 + (25.0 / 24.0) * ext_time
+
+        times = [10.0, 50.0, 90.0, 130.0, 170.0, 210.0]
+
+        def measure(ext_time, _offset, _ratio, label):
+            return CheckpointResult(label, ext_time, picture(ext_time), 0.86)
+
+        fit = walk_locked_points(times, measure, offset=2.0, ratio=1.0, ext_duration=240.0)
+        self.assertTrue(fit.piecewise)
+        self.assertGreaterEqual(len(fit.segments), 2)
+        self.assertEqual(len(fit.segments[0].lock_times), 3)
+        self.assertEqual(len(fit.segments[1].lock_times), 3)
+        self.assertLess(max(fit.segments[0].lock_times), 100.0)
+        self.assertGreater(min(fit.segments[1].lock_times), 100.0)
+        self.assertLess(abs(map_ext_time(fit.segments, 30.0) - picture(30.0)), 0.040)
+        self.assertLess(abs(map_ext_time(fit.segments, 171.0) - picture(171.0)), 0.040)
+        self.assertGreater(abs(fit.segments[1].restart_ms), 40.0)
+        shown = _walk_result(fit.points, fit.segments, fit.piecewise, fit.offset, fit.ratio)
+        text = checkpoint_summary_text(shown)
+        self.assertIn("多區段", text)
+        self.assertIn("三個音效點", text)
+        self.assertIn("偏差超過 40ms", text)
+        self.assertIn("共同音效錨點", text)
+
+    def test_walk_ignores_single_point_noise_and_refines_slope(self) -> None:
+        # 模擬 90 分鐘影片：真實關係 -0.694 + 1.00046*t，每點有 ±18ms 雜訊，外加數個單點 ±180ms 離群值
+        true_offset, true_ratio = -0.694, 1.00046
+        rng = np.random.default_rng(42)
+        times = [float(t) for t in range(40, 5400, 90)]
+        noise = rng.uniform(-0.018, 0.018, size=len(times))
+        # 插入 4 個單點雜訊尖峰（模擬配音干擾或重複節拍）
+        for bad_idx, spike in ((5, 0.178), (15, -0.151), (30, -0.387), (45, 0.210)):
+            noise[bad_idx] = spike
+        noise_map = dict(zip(times, noise))
+
+        def measure(ext_time, _offset, _ratio, label):
+            return CheckpointResult(label, ext_time, true_offset + true_ratio * ext_time + noise_map[ext_time], 0.55)
+
+        fit = walk_locked_points(times, measure, offset=-0.70, ratio=1.0, ext_duration=5500.0)
+        self.assertTrue(fit.locked)
+        self.assertFalse(fit.piecewise, msg=f"不應因單點雜訊切成多段: {fit.segments}")
+        for moment in (60.0, 2700.0, 5300.0):
+            err = abs((fit.offset + fit.ratio * moment) - (true_offset + true_ratio * moment))
+            self.assertLess(err, 0.025, msg=f"t={moment}s err={err:.4f}s")
+
+    def test_walk_keeps_stable_ratio_across_real_splice_cut(self) -> None:
+        # 模擬 60 分鐘影片：前半段與後半段同為 1001/1000，但在第 30 分鐘有真實 0.85 秒剪輯跳變 + ±12ms 雜訊
+        ratio = 1001.0 / 1000.0
+        rng = np.random.default_rng(7)
+        times = [float(t) for t in range(40, 3600, 90)]
+        noise = dict(zip(times, rng.uniform(-0.012, 0.012, size=len(times))))
+
+        def picture(t: float) -> float:
+            off = -0.5 if t < 1800.0 else 0.35
+            return off + ratio * t
+
+        def measure(ext_time, _offset, _ratio, label):
+            return CheckpointResult(label, ext_time, picture(ext_time) + noise[ext_time], 0.65)
+
+        fit = walk_locked_points(times, measure, offset=-0.5, ratio=1.0, ext_duration=3650.0)
+        self.assertTrue(fit.piecewise)
+        self.assertEqual(len(fit.segments), 2, msg=f"應精準切成 2 段而非過度切碎: {fit.segments}")
+        for seg in fit.segments:
+            self.assertLess(abs(seg.ratio - ratio), 0.0005, msg=f"段速不應劇烈飄移: {seg}")
+        self.assertLess(abs(map_ext_time(fit.segments, 900.0) - picture(900.0)), 0.025)
+        self.assertLess(abs(map_ext_time(fit.segments, 2700.0) - picture(2700.0)), 0.025)
 
 
 class AlignTests(unittest.TestCase):
@@ -602,6 +791,83 @@ class ToolTests(unittest.TestCase):
         # 確認新增的外部音軌排在字幕軌前面
         self.assertEqual([t.type for t in merged.all_tracks], ["audio", "audio", "subtitles"])
         self.assertEqual([s.name for s in merged.subtitles], ["繁體字幕"])
+
+    def test_piecewise_timestamps_change_duration(self) -> None:
+        src = self.root / "tone.wav"
+        _run(
+            [
+                self.ffmpeg, "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+                "-c:a", "pcm_s16le",
+                str(src),
+            ]
+        )
+        segments = [
+            AlignSegment(0.0, 2.0, 0.0, 1.0, 1, 1),
+            AlignSegment(2.0, 4.0, 0.5, 25 / 24, 25, 24, cut=True),
+        ]
+        aligned = render_aligned_external(self.mkvmerge, src, 0, segments, self.root / "work")
+        info = identify_media(self.mkvmerge, aligned)
+        assert info.duration_s is not None
+        self.assertGreater(info.duration_s, 4.45)
+        self.assertLess(info.duration_s, 4.95)
+
+    def test_piecewise_negative_offset_renders_without_order_error(self) -> None:
+        src = self.root / "neg.ac3"
+        _run(
+            [
+                self.ffmpeg, "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=48000",
+                "-c:a", "ac3",
+                str(src),
+            ]
+        )
+        segments = [
+            AlignSegment(0.0, 2.0, -0.694, 1.0, 1, 1),
+            AlignSegment(2.0, 4.0, -0.295, 1.001, 1001, 1000, cut=True),
+        ]
+        aligned = render_aligned_external(self.mkvmerge, src, 0, segments, self.root / "work_neg")
+        info = identify_media(self.mkvmerge, aligned)
+        assert info.duration_s is not None
+        self.assertGreater(info.duration_s, 3.0)
+        self.assertLess(info.duration_s, 4.0)
+
+    def test_delayed_audio_pts_mkv_aligns_checkpoints_accurately(self) -> None:
+        # 真實 BD MKV 常見情境：影片從 0:00 開始，但音軌有 +500ms 容器 PTS 延遲
+        eng = np.vstack([
+            synth_program(60, dialogue_shift=0.0, dialogue_seed=1, noise_seed=51),
+            synth_program(60, dialogue_shift=0.0, dialogue_seed=2, noise_seed=52),
+            synth_program(60, dialogue_shift=0.0, dialogue_seed=3, noise_seed=53),
+        ])
+        chi = np.vstack([
+            synth_program(60, dialogue_shift=0.35, dialogue_seed=11, noise_seed=51),
+            synth_program(60, dialogue_shift=0.35, dialogue_seed=12, noise_seed=52),
+            synth_program(60, dialogue_shift=0.35, dialogue_seed=13, noise_seed=53),
+        ])
+        w_eng, w_chi = self.root / "eng.wav", self.root / "chi.wav"
+        write_wav(w_eng, eng)
+        write_wav(w_chi, chi)
+        vid = self.root / "vid.mkv"
+        movie = self.root / "delayed_movie.mkv"
+        _run([
+            self.ffmpeg, "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=180:size=160x120:rate=24",
+            "-c:v", "libx264", "-preset", "ultrafast", str(vid),
+        ])
+        _run([self.mkvmerge, "-o", str(movie), str(vid), "--sync", "0:500", str(w_eng)])
+        im = identify_media(self.mkvmerge, movie)
+        ie = identify_media(self.mkvmerge, w_chi)
+        result = align_files(
+            movie, im.tracks[0], w_chi, ie.tracks[0],
+            ffmpeg=self.ffmpeg, movie_duration=im.duration_s, external_duration=ie.duration_s,
+        )
+        self.assertTrue(result.accepted, msg=repr(result))
+        self.assertFalse(result.piecewise)
+        self.assertGreaterEqual(len(result.checkpoints), 3)
+        self.assertLess(abs(result.offset - 0.500), 0.030, msg=repr(result))
+        self.assertLess(abs(result.ratio - 1.0), 0.0005, msg=repr(result))
+        for cp in result.checkpoints:
+            self.assertLess(abs(cp.residual_ms), 25.0, msg=repr(cp))
 
 
 class TrackLabelTests(unittest.TestCase):

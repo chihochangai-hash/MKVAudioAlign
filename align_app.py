@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -79,13 +80,15 @@ from align_logic import (
     probe_tool,
     quote_command,
     ratio_text,
+    render_aligned_external,
     run_mkvmerge,
+    segment_summary_text,
     track_detail,
     track_marks,
     track_name_key,
     type_label,
+    sample_range_label,
     validate_suffix,
-    window_label,
 )
 
 CONTEXT_KEY = r"Software\Classes\SystemFileAssociations\.mkv\shell\MKVAudioAlign"
@@ -395,18 +398,24 @@ class MuxWorker(QThread):
     succeeded = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, args: list[str], output: Path):
+    def __init__(self, args: list[str], output: Path, prepare=None):
         super().__init__()
         self.args = args
         self.output = output
+        self.prepare = prepare
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
         self.cancel_event.set()
 
     def run(self) -> None:
+        temp: tempfile.TemporaryDirectory[str] | None = None
         try:
-            run_mkvmerge(self.args, self._on_line, self.cancel_event)
+            args = self.args
+            if self.prepare is not None:
+                temp = tempfile.TemporaryDirectory(prefix="mkv-align-")
+                args = self.prepare(temp.name, self.cancel_event, self.log.emit)
+            run_mkvmerge(args, self._on_line, self.cancel_event)
         except Cancelled:
             _remove(self.output)
             self.failed.emit("已停止")
@@ -415,6 +424,9 @@ class MuxWorker(QThread):
             _remove(self.output)
             self.failed.emit(str(exc))
             return
+        finally:
+            if temp is not None:
+                temp.cleanup()
         if not self.output.exists() or self.output.stat().st_size <= 0:
             _remove(self.output)
             self.failed.emit("mkvmerge 沒有寫出檔案")
@@ -948,8 +960,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         _no_window_app_id()
         self.setWindowTitle("MKV 音軌對齊 & 軌道挑選")
-        self.resize(1060, 860)
-        self.setMinimumSize(880, 680)
+        self.resize(1060, 940)
+        self.setMinimumSize(880, 740)
         if settings_path:
             self.settings = QSettings(settings_path, QSettings.Format.IniFormat)
         else:
@@ -1037,6 +1049,8 @@ class MainWindow(QMainWindow):
         cards.addWidget(self.external_card, 1)
         root.addLayout(cards)
 
+        root.addWidget(self._build_sample_card())
+
         align_bar = QHBoxLayout()
         align_bar.setSpacing(8)
         self.start_button = QPushButton("開始對齊外部音軌")
@@ -1080,7 +1094,7 @@ class MainWindow(QMainWindow):
         self.formula_value = self._result_cell(result_layout, 3, 0, "對應公式")
         self.band_value = self._result_cell(result_layout, 3, 2, "頻帶")
 
-        result_layout.addWidget(QLabel("頭中尾檢查"), 4, 0)
+        result_layout.addWidget(QLabel("音效錨點"), 4, 0)
         self.checkpoint_value = QLabel("—")
         self.checkpoint_value.setWordWrap(True)
         self.checkpoint_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1309,6 +1323,169 @@ class MainWindow(QMainWindow):
         layout.addWidget(note)
         layout.addLayout(btn_row)
         return card, path_label, combo, note, clear_btn
+
+    def _build_sample_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
+
+        title = QLabel("取樣範圍")
+        title.setObjectName("section")
+        hint = QLabel(
+            "片頭若是片廠廣告，把起點填到正片開始之後。參考影片和外部音軌可以各填各的。"
+            "比對區間直接填幾分幾秒；這次只比這一段，不會先用較短的開頭就結束。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+
+        start_row = QHBoxLayout()
+        start_row.setSpacing(6)
+        start_row.addWidget(QLabel("參考起點"))
+        mkv_min, mkv_sec = self._load_clock("sample_mkv_min", "sample_mkv_sec", 0, 0)
+        self.sample_mkv_min = self._clock_spin(999, " 分", "參考音軌從第幾分鐘之後開始取樣")
+        self.sample_mkv_sec = self._clock_spin(59, " 秒", "參考音軌的秒數，0–59")
+        self.sample_mkv_min.setValue(mkv_min)
+        self.sample_mkv_sec.setValue(mkv_sec)
+        start_row.addWidget(self.sample_mkv_min)
+        start_row.addWidget(self.sample_mkv_sec)
+        start_row.addSpacing(12)
+        start_row.addWidget(QLabel("外部起點"))
+        ext_min, ext_sec = self._load_clock("sample_ext_min", "sample_ext_sec", 0, 0)
+        self.sample_ext_min = self._clock_spin(999, " 分", "外部音軌從第幾分鐘之後開始取樣")
+        self.sample_ext_sec = self._clock_spin(59, " 秒", "外部音軌的秒數，0–59")
+        self.sample_ext_min.setValue(ext_min)
+        self.sample_ext_sec.setValue(ext_sec)
+        start_row.addWidget(self.sample_ext_min)
+        start_row.addWidget(self.sample_ext_sec)
+        start_row.addStretch(1)
+        layout.addLayout(start_row)
+
+        length_row = QHBoxLayout()
+        length_row.setSpacing(6)
+        length_row.addWidget(QLabel("比對區間"))
+        len_min, len_sec = self._load_clock("sample_len_min", "sample_len_sec", 5, 0)
+        self.sample_len_min = self._clock_spin(999, " 分", "這次要比對幾分鐘。可直接輸入，不必用下面的按鈕。")
+        self.sample_len_sec = self._clock_spin(59, " 秒", "比對區間的秒數，0–59")
+        self.sample_len_min.setValue(len_min)
+        self.sample_len_sec.setValue(len_sec)
+        length_row.addWidget(self.sample_len_min)
+        length_row.addWidget(self.sample_len_sec)
+        length_row.addSpacing(8)
+        self.sample_preset_buttons: dict[int, QPushButton] = {}
+        for minutes in (1, 5, 10, 30, 60):
+            button = QPushButton(f"{minutes} 分")
+            button.setObjectName(f"samplePreset{minutes}")
+            button.setToolTip(f"把比對區間填成 {minutes} 分 0 秒")
+            button.clicked.connect(lambda _checked=False, m=minutes: self.set_sample_length(m))
+            length_row.addWidget(button)
+            self.sample_preset_buttons[minutes] = button
+        self.sample_hint = QLabel("")
+        self.sample_hint.setObjectName("warning")
+        length_row.addWidget(self.sample_hint)
+        length_row.addStretch(1)
+        layout.addLayout(length_row)
+
+        self.hard_align_check = QCheckBox("艱困比對模式")
+        self.hard_align_check.setToolTip(
+            "從起點比到音軌結尾，給短區間對不準時用。會比較久，也比較吃記憶體。片頭廣告仍可用上面的起點跳過。"
+        )
+        saved_hard = str(self.settings.value("hard_align", "false") or "false").lower() in {"1", "true", "yes"}
+        self.hard_align_check.setChecked(saved_hard)
+        self.hard_align_check.toggled.connect(self._on_hard_align_toggled)
+        layout.addWidget(self.hard_align_check)
+
+        for spin in (
+            self.sample_mkv_min,
+            self.sample_mkv_sec,
+            self.sample_ext_min,
+            self.sample_ext_sec,
+            self.sample_len_min,
+            self.sample_len_sec,
+        ):
+            spin.valueChanged.connect(self._save_sample_span)
+        self._apply_hard_align_ui()
+        return card
+
+    def _clock_spin(self, maximum: int, suffix: str, tooltip: str) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(0, maximum)
+        spin.setSuffix(suffix)
+        spin.setFixedWidth(92 if maximum > 59 else 78)
+        spin.setToolTip(tooltip)
+        spin.setAccelerated(True)
+        return spin
+
+    def _load_clock(self, key_min: str, key_sec: str, default_min: int, default_sec: int) -> tuple[int, int]:
+        def _as_int(value: object, default: int, upper: int) -> int:
+            try:
+                number = int(float(value))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return default
+            return max(0, min(upper, number))
+
+        minutes = _as_int(self.settings.value(key_min, default_min), default_min, 999)
+        seconds = _as_int(self.settings.value(key_sec, default_sec), default_sec, 59)
+        return minutes, seconds
+
+    def sample_span(self) -> tuple[float, float, float]:
+        start_mkv = self.sample_mkv_min.value() * 60 + self.sample_mkv_sec.value()
+        start_ext = self.sample_ext_min.value() * 60 + self.sample_ext_sec.value()
+        length = self.sample_len_min.value() * 60 + self.sample_len_sec.value()
+        return float(start_mkv), float(start_ext), float(length)
+
+    def set_sample_length(self, minutes: int) -> None:
+        self.sample_len_min.setValue(int(minutes))
+        self.sample_len_sec.setValue(0)
+
+    def _save_sample_span(self, *_args: object) -> None:
+        self.settings.setValue("sample_mkv_min", self.sample_mkv_min.value())
+        self.settings.setValue("sample_mkv_sec", self.sample_mkv_sec.value())
+        self.settings.setValue("sample_ext_min", self.sample_ext_min.value())
+        self.settings.setValue("sample_ext_sec", self.sample_ext_sec.value())
+        self.settings.setValue("sample_len_min", self.sample_len_min.value())
+        self.settings.setValue("sample_len_sec", self.sample_len_sec.value())
+        self.settings.sync()
+        self._refresh_sample_hint()
+
+    def _on_hard_align_toggled(self, checked: bool) -> None:
+        self.settings.setValue("hard_align", bool(checked))
+        self.settings.sync()
+        self._apply_hard_align_ui()
+
+    def _apply_hard_align_ui(self) -> None:
+        hard = self.hard_align_check.isChecked()
+        for widget in (self.sample_len_min, self.sample_len_sec, *self.sample_preset_buttons.values()):
+            widget.setEnabled(not hard)
+        self._refresh_sample_hint()
+
+    def _refresh_sample_hint(self) -> None:
+        if self.hard_align_check.isChecked():
+            self.sample_hint.setText("會從起點聽到結尾，比對區間這時不用填。")
+            return
+        _start_mkv, _start_ext, length = self.sample_span()
+        if length < 8:
+            self.sample_hint.setText("比對區間至少要 8 秒。")
+        else:
+            self.sample_hint.setText("")
+
+    def _sample_too_short(
+        self,
+        start_mkv: float,
+        start_ext: float,
+        movie_info: MediaInfo | None,
+        external_info: MediaInfo | None,
+    ) -> str:
+        if movie_info is not None and movie_info.duration_s and movie_info.duration_s > 0:
+            if movie_info.duration_s - start_mkv < 8:
+                return "參考音軌從這個起點之後剩下不到 8 秒，請把參考起點往前移。"
+        if external_info is not None and external_info.duration_s and external_info.duration_s > 0:
+            if external_info.duration_s - start_ext < 8:
+                return "外部音軌從這個起點之後剩下不到 8 秒，請把外部起點往前移。"
+        return ""
 
     def _result_cell(self, layout: QGridLayout, row: int, col: int, name: str) -> QLabel:
         layout.addWidget(QLabel(name), row, col)
@@ -1645,7 +1822,10 @@ class MainWindow(QMainWindow):
                         ext_detail_parts.append(f"{hz / 1000:g} kHz" if hz >= 1000 else f"{hz:g} Hz")
                     if self.result is not None and self.result.accepted:
                         prefix = "手動微調" if self.result.manual_adjusted else "已對齊"
-                        ext_mark = f"{prefix} --sync {self.result.sync}"
+                        if self.result.piecewise and len(self.result.segments) >= 2:
+                            ext_mark = f"{prefix} 分段 {len(self.result.segments)} 段"
+                        else:
+                            ext_mark = f"{prefix} --sync {self.result.sync}"
                     elif self.result is not None:
                         ext_mark = "對齊未通過"
                     else:
@@ -1893,8 +2073,23 @@ class MainWindow(QMainWindow):
                 f"找不到可用的 ffmpeg：{self.ffmpeg}\n請點右上角「設定（執行檔路徑）」指定 ffmpeg.exe。",
             )
             return
+        start_mkv, start_ext, length = self.sample_span()
+        hard = self.hard_align_check.isChecked()
+        if not hard and length < 8:
+            self.status_label.setText("比對區間至少要 8 秒。")
+            self._append("比對區間至少要 8 秒。請填分鐘和秒，或按 1／5／10／30／60 分。")
+            return
+        short = self._sample_too_short(start_mkv, start_ext, movie_info, external_info)
+        if short:
+            self.status_label.setText(short)
+            self._append(short)
+            return
         self._clear_result()
         self._append("依低頻、高頻音效、瞬態和立體聲側邊對齊。口白頻段只作參考。")
+        if hard:
+            self._append("艱困比對：從起點比到音軌結尾。解碼整段會比較久，也比較吃記憶體。")
+        else:
+            self._append(f"比對範圍：{sample_range_label(length, start_mkv, start_ext)}。")
         self._append(f"MKV 音軌 {movie_track.label()}")
         self._append(f"外部音軌 {external_track.label()}")
         worker = AlignWorker(
@@ -1905,6 +2100,10 @@ class MainWindow(QMainWindow):
             ffmpeg=self.ffmpeg,
             movie_duration=None if movie_info is None else movie_info.duration_s,
             external_duration=None if external_info is None else external_info.duration_s,
+            start_mkv=start_mkv,
+            start_ext=start_ext,
+            windows=None if hard else [length],
+            full_span=hard,
         )
         worker.status.connect(self._on_status)
         worker.succeeded.connect(self._on_aligned)
@@ -1935,8 +2134,11 @@ class MainWindow(QMainWindow):
                 self._append(note)
             if result.checkpoints:
                 self._append(checkpoint_summary_text(result))
-            self._append(formula_text(result.offset, result.ratio))
-            self._append(f"--sync {result.sync}")
+            if result.piecewise and len(result.segments) >= 2:
+                self._append("另存會按上面各段寫入時間戳。")
+            else:
+                self._append(formula_text(result.offset, result.ratio))
+                self._append(f"--sync {result.sync}")
         self.progress.setValue(100 if isinstance(result, AlignResult) and result.accepted else self.progress.value())
         self._refresh_buttons()
 
@@ -1965,28 +2167,47 @@ class MainWindow(QMainWindow):
         self.offset_value.setText(offset_text(result.offset) + tag)
         self.ratio_value.setText(ratio_text(result.ratio, result.ratio_num, result.ratio_den) + tag)
         self.window_value.setText(
-            "手動設定" if (result.manual_adjusted and result.window_seconds <= 0) else window_label(result.window_seconds)
+            "手動設定"
+            if (result.manual_adjusted and result.window_seconds <= 0)
+            else sample_range_label(
+                result.window_seconds,
+                result.sample_start_mkv,
+                result.sample_start_ext,
+                full_span=result.full_span,
+            )
         )
         self.score_value.setText(
             "手動設定" if (result.manual_adjusted and result.window_seconds <= 0) else f"{result.score:.2f}，突出度 {result.prominence:.2f}"
         )
-        self.formula_value.setText(formula_text(result.offset, result.ratio))
+        if result.piecewise and len(result.segments) >= 2:
+            self.formula_value.setText(segment_summary_text(result))
+        else:
+            self.formula_value.setText(formula_text(result.offset, result.ratio))
         self.band_value.setText(
             "—" if (result.manual_adjusted and not result.band_scores) else band_score_text(result.band_scores, result.speech_score)
         )
         self.checkpoint_value.setText(
             "—" if (result.manual_adjusted and not result.checkpoints and result.window_seconds <= 0) else checkpoint_summary_text(result)
         )
-        self.sync_edit.setText(f"--sync {result.sync}")
+        if result.piecewise and len(result.segments) >= 2 and not result.manual_adjusted:
+            self.sync_edit.setText(segment_summary_text(result))
+        else:
+            self.sync_edit.setText(f"--sync {result.sync}")
         if result.accepted:
-            if result.cut_mismatch:
-                self.warning_label.setText(
-                    "注意：頭中尾多點檢查發現部分區間殘差較大，兩邊可能是不同剪輯版本（增減片段）。"
+            notes: list[str] = []
+            if result.piecewise and len(result.segments) >= 2 and not result.manual_adjusted:
+                notes.append(
+                    f"已鎖定三個音效點往後比對，偏差超過 40ms 的地方分成 {len(result.segments)} 段，每段的偏移和速度比寫在下方。"
                 )
-            else:
-                self.warning_label.setText("")
+            if result.cut_mismatch:
+                notes.append("有錨點落差很大，兩邊可能是不同剪輯版本（增減片段）。")
+            self.warning_label.setText("".join(notes))
             if result.manual_adjusted:
                 self.status_label.setText("已套用手動微調參數。可在下方確認軌道與名稱後另存。")
+            elif result.piecewise and len(result.segments) >= 2:
+                self.status_label.setText(
+                    "對齊完成。音效點偏差超過 40ms 的地方已分成多段。可直接另存；若改上面的延遲或速度比，會改回整軌同一組。"
+                )
             else:
                 self.status_label.setText("對齊完成。可在上方微調參數，或於下方挑選軌道與改名後另存。")
         else:
@@ -2183,8 +2404,53 @@ class MainWindow(QMainWindow):
             return
 
         self.settings.setValue("suffix", suffix)
-        self._append(quote_command(command))
-        worker = MuxWorker(command, output)
+        prepare = None
+        if (
+            include_ext
+            and result is not None
+            and result.piecewise
+            and len(result.segments) >= 2
+            and external is not None
+            and ext_track is not None
+        ):
+            segments = list(result.segments)
+            source = external
+            source_track = ext_track.track_id
+            names = dialog.movie_track_names()
+            ext_name = dialog.external_track_name()
+            ext_lang = dialog.external_language() or None
+            movie_tracks = movie_info.all_tracks
+
+            def prepare(work: str, cancel: threading.Event, log) -> list[str]:
+                log("正在依共同音效錨點寫入分段時間戳…")
+                aligned = render_aligned_external(
+                    self.mkvmerge,
+                    source,
+                    source_track,
+                    segments,
+                    Path(work),
+                    cancel=cancel,
+                )
+                built = build_mux_command(
+                    self.mkvmerge,
+                    movie,
+                    aligned,
+                    0,
+                    0.0,
+                    1.0,
+                    output,
+                    movie_track_names=names,
+                    external_track_name=ext_name,
+                    movie_tracks=movie_tracks,
+                    external_language=ext_lang,
+                )
+                log(quote_command(built))
+                return built
+
+            self._append(segment_summary_text(result))
+        else:
+            self._append(quote_command(command))
+        worker = MuxWorker(command, output, prepare)
         worker.progress.connect(self.progress.setValue)
         worker.log.connect(self._append)
         worker.succeeded.connect(self._on_muxed)

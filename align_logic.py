@@ -12,7 +12,12 @@ ratio > 1 表示外部音軌偏快，mkvmerge 會把時間軸乘上這個比。
 （中間人聲會被減掉）。口白帶只算出來當參考，不參與對齊。
 對上之後，念白會落在同一個畫面時間。
 
-搜尋先看前 1 分鐘。沒有穩定重合就改前 5 分鐘，再加大到 15、30、60 分鐘。
+未指定區間時，搜尋先看前 1 分鐘。沒有穩定重合就改前 5 分鐘，再加大到 15、30、60 分鐘。
+若指定取樣起點和比對長度，就只比對那一段（片頭廣告可跳過），不再自動加長。
+初步對上之後，從取樣起點往後找共同音效：先鎖定三個音效點，算出這一段的
+偏移和速度比，再沿這條線往後比。下一個音效點偏差超過 40ms，就從那裡重找
+三個音效點並重算，一直到音軌結尾。整段都在 40ms 以內就用一組 --sync；
+分成兩段以上時，另存改寫各段時間戳。
 """
 
 from __future__ import annotations
@@ -44,6 +49,13 @@ MIN_PROMINENCE = 0.045
 MIN_ANCHOR_SCORE = 0.22
 MIN_OVERLAP_S = 8.0
 MIN_SUPPORT_SCORE = 0.18
+# 鎖定三個音效點後往後走。下一個點偏離這條線超過 40ms，就重鎖三點。
+DRIFT_BREAK_S = 0.040
+EFFECT_BUCKET_S = 45.0
+EFFECT_PROBE_S = 16.0
+LOCK_SPAN_S = 30.0
+LOCK_GAP_S = 8.0
+LOCK_SCORE = 0.35
 
 MOVIE_EXT = {".mkv", ".mk3d", ".mks", ".mp4", ".m4v", ".mov", ".ts", ".m2ts"}
 AUDIO_EXT = {
@@ -340,6 +352,21 @@ class CheckpointResult:
 
 
 @dataclass
+class AlignSegment:
+    """外部時間落在 [ext_start, ext_end) 時，MKV 時間 = offset + ratio × 外部時間。"""
+
+    ext_start: float
+    ext_end: float
+    offset: float
+    ratio: float
+    ratio_num: int = 1
+    ratio_den: int = 1
+    cut: bool = False
+    lock_times: tuple[float, ...] = ()
+    restart_ms: float = 0.0
+
+
+@dataclass
 class AlignResult:
     offset: float
     ratio: float
@@ -361,6 +388,11 @@ class AlignResult:
     max_drift_ms: float | None = None
     cut_mismatch: bool = False
     manual_adjusted: bool = False
+    sample_start_mkv: float = 0.0
+    sample_start_ext: float = 0.0
+    segments: list[AlignSegment] = field(default_factory=list)
+    piecewise: bool = False
+    full_span: bool = False
 
 
 def no_window_flags() -> int:
@@ -395,6 +427,16 @@ def find_mkvmerge(preferred: str = "") -> str:
     if found:
         return found
     return preferred or str(MKVMERGE_DEFAULT)
+
+
+def find_mkvextract(mkvmerge: str) -> str:
+    sibling = Path(mkvmerge).with_name("mkvextract.exe")
+    if sibling.is_file():
+        return str(sibling)
+    found = which("mkvextract")
+    if found:
+        return found
+    return str(sibling)
 
 
 def find_ffmpeg(preferred: str = "") -> str:
@@ -679,20 +721,30 @@ def assign_dropped_files(paths, target: str = "auto") -> DropAssignment:
     return DropAssignment(movie, external, ignored)
 
 
-def plan_windows(duration: float | None) -> list[float]:
-    """先 1 分鐘、再 5 分鐘，然後 15、30、60 分鐘。檔案較短就停在實際長度。"""
+def plan_windows(
+    duration: float | None,
+    steps: list[float] | tuple[float, ...] | None = None,
+) -> list[float]:
+    """先 1 分鐘、再 5 分鐘，然後 15、30、60 分鐘。檔案較短就停在實際長度。
+
+    steps 有給時改用那一串長度，仍會截到 duration。只給一個長度就只比那一段。
+    """
+    source = WINDOW_STEPS if steps is None else steps
+    chosen_steps = [float(step) for step in source if float(step) > 0]
+    if not chosen_steps:
+        return []
     if duration is None or duration <= 0:
-        return list(WINDOW_STEPS)
-    if duration < 8:
+        return chosen_steps
+    if duration < MIN_OVERLAP_S:
         return [float(duration)]
     chosen: list[float] = []
-    for step in WINDOW_STEPS:
+    for step in chosen_steps:
         if duration > step + 0.5:
-            chosen.append(float(step))
+            chosen.append(step)
         else:
             chosen.append(float(duration))
             break
-    return chosen
+    return chosen or [float(duration)]
 
 
 def window_label(seconds: float) -> str:
@@ -700,10 +752,75 @@ def window_label(seconds: float) -> str:
         return "前 1 分鐘"
     if abs(seconds - 300) < 1:
         return "前 5 分鐘"
+    return f"前 {window_span_text(seconds)}"
+
+
+def window_span_text(seconds: float) -> str:
+    """比對長度，例如「10 分鐘」或「1 分 30 秒」。"""
+    if seconds < 0:
+        seconds = 0.0
     minutes = seconds / 60.0
     if minutes >= 1 and abs(minutes - round(minutes)) < 0.05:
-        return f"前 {int(round(minutes))} 分鐘"
-    return f"前 {seconds:.0f} 秒"
+        return f"{int(round(minutes))} 分鐘"
+    whole = int(seconds)
+    mins, secs = divmod(whole, 60)
+    if mins and secs:
+        return f"{mins} 分 {secs} 秒"
+    if mins:
+        return f"{mins} 分鐘"
+    return f"{whole} 秒"
+
+
+def sample_clock(seconds: float) -> str:
+    """取樣起點，例如 5:00 或 1:05:00。"""
+    total = int(round(float(seconds)))
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def hard_span_length(remain_mkv: float | None, remain_ext: float | None) -> float:
+    """艱困比對用的長度：起點之後較短的那一條。還不知道長度時先解到檔尾。"""
+    known = [float(value) for value in (remain_mkv, remain_ext) if value is not None and value > 0]
+    if not known:
+        return 24.0 * 3600.0
+    return float(min(known))
+
+
+def sample_range_label(
+    seconds: float,
+    start_mkv: float = 0.0,
+    start_ext: float = 0.0,
+    full_span: bool = False,
+) -> str:
+    """從檔頭開始時維持「前 N 分鐘」。有起點時寫出從幾分幾秒之後比對。"""
+    if full_span:
+        span = window_span_text(seconds)
+        if abs(start_mkv) < 0.5 and abs(start_ext) < 0.5:
+            return f"艱困比對整段 {span}"
+        if abs(start_mkv - start_ext) < 0.5:
+            return f"艱困比對 {sample_clock(start_mkv)} 之後的整段 {span}"
+        return f"艱困比對，參考 {sample_clock(start_mkv)}、外部 {sample_clock(start_ext)} 之後的整段 {span}"
+    if abs(start_mkv) < 0.5 and abs(start_ext) < 0.5:
+        return window_label(seconds)
+    span = window_span_text(seconds)
+    if abs(start_mkv - start_ext) < 0.5:
+        return f"{sample_clock(start_mkv)} 之後的 {span}"
+    return f"參考 {sample_clock(start_mkv)}、外部 {sample_clock(start_ext)} 之後的 {span}"
+
+
+def lift_sample_offset(local_offset: float, ratio: float, start_mkv: float, start_ext: float) -> float:
+    """切片裡的 offset 換成整條檔案的 offset。
+
+    切片時間：mkv_local = local_offset + ratio × ext_local
+    檔案時間：mkv = start_mkv + local_offset + ratio × (ext - start_ext)
+    所以 global_offset = start_mkv + local_offset − ratio × start_ext。
+    """
+    return float(start_mkv) + float(local_offset) - float(ratio) * float(start_ext)
 
 
 _STANDARD_FILM_FRACTIONS = (
@@ -819,7 +936,14 @@ def apply_manual_tuning(
         max_drift_ms=max_drift,
         cut_mismatch=base.cut_mismatch,
         manual_adjusted=is_manual,
+        sample_start_mkv=base.sample_start_mkv,
+        sample_start_ext=base.sample_start_ext,
+        piecewise=False,
+        segments=[],
+        full_span=base.full_span,
     )
+    if is_manual and base.piecewise:
+        tuned.notes.append("手動微調改回整軌同一組偏移和速度比。")
     return _fill_sync(tuned, track_id)
 
 
@@ -869,20 +993,65 @@ def band_score_text(scores: dict[str, float], speech: float | None) -> str:
     return text
 
 
+def _segment_phrase(seg: AlignSegment, index: int) -> str:
+    start = sample_clock(seg.ext_start)
+    end = sample_clock(seg.ext_end)
+    if seg.ratio_num == seg.ratio_den:
+        speed = "同速"
+    else:
+        speed = f"{seg.ratio:.6f}（{seg.ratio_num}/{seg.ratio_den}）"
+    locks = ""
+    if len(seg.lock_times) >= 3:
+        clocks = "、".join(sample_clock(t) for t in seg.lock_times[:3])
+        locks = f"，三個音效點 {clocks}"
+    if seg.cut:
+        reason = "，剪輯斷點"
+    elif index > 0 and abs(seg.restart_ms) >= 40.0:
+        reason = f"，偏差超過 40ms（{seg.restart_ms:+.0f}ms）後重鎖"
+    else:
+        reason = ""
+    return f"{start}–{end} 偏移 {seg.offset:+.3f} 秒、{speed}{locks}{reason}"
+
+
+def segment_summary_text(result: AlignResult) -> str:
+    if len(result.segments) < 2:
+        return ""
+    parts = [_segment_phrase(seg, index) for index, seg in enumerate(result.segments)]
+    return "多區段：" + "；".join(parts)
+
+
+def _checkpoint_phrase(cp: CheckpointResult) -> str:
+    stamp = _clock(cp.ext_time).split(".")[0]
+    picture = _clock(cp.mkv_time).split(".")[0]
+    tag = f"{cp.label} 外部 {stamp}→參考 {picture}（{cp.residual_ms:+.0f}ms，分數 {cp.score:.2f}）"
+    if not cp.inlier:
+        tag += "[偏離]"
+    return tag
+
+
 def checkpoint_summary_text(result: AlignResult) -> str:
+    spans = segment_summary_text(result)
     if not result.checkpoints:
-        return "短音訊（已在單一區間內完整比對）"
-    inliers = [cp for cp in result.checkpoints if cp.inlier]
-    parts: list[str] = []
-    for cp in result.checkpoints:
-        stamp = _clock(cp.ext_time).split(".")[0]
-        tag = f"{cp.label} {stamp} ({cp.residual_ms:+.0f}ms)"
-        if not cp.inlier:
-            tag += "[偏離]"
-        parts.append(tag)
-    drift_str = f"，最大殘差 {result.max_drift_ms:.0f} ms" if result.max_drift_ms is not None else ""
-    head = f"通過 {len(inliers)}/{len(result.checkpoints)} 點{drift_str}："
-    return head + " · ".join(parts)
+        text = "短音訊（沒有足夠的共同音效錨點）"
+        if spans:
+            text += "\n" + spans
+        return text
+    held = [cp for cp in result.checkpoints if cp.label == "沿用"]
+    shown = [cp for cp in result.checkpoints if cp.label != "沿用"]
+    parts = [_checkpoint_phrase(cp) for cp in shown]
+    text = f"共同音效錨點 {len(result.checkpoints)} 個"
+    if parts:
+        text += "：" + " · ".join(parts)
+    if held:
+        worst = max(abs(cp.residual_ms) for cp in held)
+        text += f" · 沿線再比 {len(held)} 個（最大 {worst:.0f}ms）"
+    if spans:
+        text += "\n" + spans
+    elif any(cp.label.startswith("鎖定") for cp in result.checkpoints):
+        text += "\n鎖定三個音效點後往後比對，偏差都在 40ms 以內，整軌用同一組偏移和速度比。"
+    elif len(result.checkpoints) >= 2:
+        text += "\n各錨點落在同一條線，整軌用同一組偏移和速度比。"
+    return text
 
 
 def extract_json(text: str) -> dict:
@@ -1765,8 +1934,9 @@ def plan_checkpoints(
     movie_duration: float | None,
     offset: float,
     ratio: float,
+    start_ext: float = 0.0,
 ) -> list[tuple[str, float, float]]:
-    """規劃頭、中、尾多點取樣位置：(標籤, 外部起始秒, 取樣長度秒)。"""
+    """規劃頭、中、尾多點取樣位置：(標籤, 外部起始秒, 取樣長度秒)。每點取 45 秒以確保抗口白干擾。"""
     safe_ratio = max(float(ratio), 0.5)
     candidates: list[float] = []
     if ext_duration is not None and ext_duration > 0:
@@ -1778,12 +1948,12 @@ def plan_checkpoints(
     if not candidates:
         return []
     usable_end = min(candidates)
-    lo_ext = max(0.0, -float(offset) / safe_ratio)
+    lo_ext = max(float(start_ext), 0.0, -float(offset) / safe_ratio)
     usable_span = usable_end - lo_ext
     if usable_span < 75.0:
         return []
-    probe_len = min(45.0, max(20.0, usable_span * 0.18))
-    hi_ext = usable_end - probe_len
+    probe = min(45.0, max(20.0, usable_span * 0.18))
+    hi_ext = usable_end - probe
     if hi_ext - lo_ext < 35.0:
         return []
     if usable_span < 360.0:
@@ -1799,7 +1969,7 @@ def plan_checkpoints(
             ("後段", 0.76),
             ("尾段", 0.92),
         )
-    return [(label, lo_ext + frac * (hi_ext - lo_ext), probe_len) for label, frac in specs]
+    return [(label, lo_ext + frac * (hi_ext - lo_ext), probe) for label, frac in specs]
 
 
 def _measure_checkpoint_pcm(
@@ -1938,7 +2108,141 @@ def _fit_checkpoints(
     return float(final_offset), float(final_ratio), [bool(v) for v in final_mask], float(max_drift_ms), cut_mismatch
 
 
-def _apply_checkpoint_fit(result: AlignResult, matched: list[CheckpointResult], track_id: int) -> AlignResult:
+def select_anchor_points(points: list[CheckpointResult]) -> list[CheckpointResult]:
+    """留下夠穩、而且時間往前走的共同音效點。太近的點只留分數高的。"""
+    ranked = [
+        p
+        for p in points
+        if p.score >= 0.35 and np.isfinite(p.ext_time) and np.isfinite(p.mkv_time)
+    ]
+    ranked.sort(key=lambda p: (p.ext_time, -p.score))
+    kept: list[CheckpointResult] = []
+    for point in ranked:
+        if kept and point.ext_time - kept[-1].ext_time < 20.0:
+            if point.score > kept[-1].score:
+                kept[-1] = point
+            continue
+        if kept and point.mkv_time + 1.0 < kept[-1].mkv_time:
+            continue
+        kept.append(point)
+    return kept
+
+
+def map_ext_time(segments: list[AlignSegment], ext_time: float) -> float:
+    if not segments:
+        return float(ext_time)
+    chosen = segments[-1]
+    for seg in segments:
+        if ext_time < seg.ext_end or seg is segments[-1]:
+            chosen = seg
+            break
+    return chosen.offset + chosen.ratio * float(ext_time)
+
+
+def _fill_segment(seg: AlignSegment) -> AlignSegment:
+    seg.ratio_num, seg.ratio_den = ratio_fraction(seg.ratio)
+    return seg
+
+
+def build_anchor_segments(
+    points: list[CheckpointResult],
+    *,
+    offset: float,
+    ratio: float,
+    ext_duration: float | None = None,
+) -> tuple[list[AlignSegment], bool]:
+    """相鄰錨點各連一條線。速度比落在可接受範圍就用這段自己的 offset 和 ratio。
+
+    速度比超出約 5% 時不當成變速，當成剪輯斷點：這段維持前一段的速度，
+    下一個錨點改用新的偏移。整軌一條線已經能對上時，不啟用分段。
+    """
+    anchors = select_anchor_points(points)
+    end = float(ext_duration) if ext_duration and ext_duration > 0 else 0.0
+    if len(anchors) < 2:
+        seg = _fill_segment(AlignSegment(0.0, max(end, 0.0), float(offset), float(ratio)))
+        return [seg], False
+
+    pieces: list[AlignSegment] = []
+    running_ratio = float(ratio)
+    pending_cut = False
+    last_index = len(anchors) - 2
+    for index, (left, right) in enumerate(zip(anchors, anchors[1:])):
+        dx = float(right.ext_time - left.ext_time)
+        raw = float((right.mkv_time - left.mkv_time) / dx)
+        cut = not (MIN_RATIO <= raw <= MAX_RATIO)
+        if cut:
+            used = running_ratio
+            off = float(left.mkv_time - used * left.ext_time)
+            pieces.append(
+                AlignSegment(float(left.ext_time), float(right.ext_time), off, used, cut=pending_cut)
+            )
+            pending_cut = True
+            if index == last_index:
+                restart = float(right.mkv_time - used * right.ext_time)
+                pieces.append(
+                    AlignSegment(float(right.ext_time), float(right.ext_time), restart, used, cut=True)
+                )
+            continue
+        snapped = snap_film_ratio(raw, dx, tol_seconds=0.030)
+        snapped_end = left.mkv_time + snapped * dx
+        if abs(snapped_end - right.mkv_time) <= 0.030:
+            used = snapped
+        else:
+            used = raw
+        off = float(left.mkv_time - used * left.ext_time)
+        pieces.append(
+            AlignSegment(float(left.ext_time), float(right.ext_time), off, used, cut=pending_cut)
+        )
+        pending_cut = False
+        running_ratio = used
+
+    if not pieces:
+        seg = _fill_segment(AlignSegment(0.0, max(end, 0.0), float(offset), float(ratio)))
+        return [seg], False
+
+    pieces[0].ext_start = 0.0
+    if end > pieces[-1].ext_end:
+        pieces[-1].ext_end = end
+    elif pieces[-1].ext_end <= pieces[-1].ext_start:
+        pieces[-1].ext_end = max(end, pieces[-1].ext_start + 0.001)
+
+    merged: list[AlignSegment] = []
+    for seg in pieces:
+        _fill_segment(seg)
+        if not merged:
+            merged.append(seg)
+            continue
+        prev = merged[-1]
+        boundary = seg.ext_start
+        predicted = prev.offset + prev.ratio * boundary
+        actual = seg.offset + seg.ratio * boundary
+        if (not seg.cut) and abs(prev.ratio - seg.ratio) < 5e-5 and abs(predicted - actual) <= 0.020:
+            prev.ext_end = seg.ext_end
+            continue
+        merged.append(seg)
+
+    return merged, len(merged) >= 2
+
+
+def map_packet_ms(times_ms: list[float], segments: list[AlignSegment]) -> list[float]:
+    """把每個音訊封包的時間戳改到對應分段。結果嚴格遞增，mkvmerge 才收。"""
+    mapped: list[float] = []
+    previous = -1.0e18
+    for raw in times_ms:
+        value = map_ext_time(segments, float(raw) / 1000.0) * 1000.0
+        if value <= previous:
+            value = previous + 0.001
+        previous = value
+        mapped.append(value)
+    return mapped
+
+
+def _apply_checkpoint_fit(
+    result: AlignResult,
+    matched: list[CheckpointResult],
+    track_id: int,
+    ext_duration: float | None = None,
+) -> AlignResult:
     result.checkpoints = matched
     fitted = _fit_checkpoints(matched)
     if fitted is None:
@@ -1950,12 +2254,513 @@ def _apply_checkpoint_fit(result: AlignResult, matched: list[CheckpointResult], 
     result.ratio = new_ratio
     result.max_drift_ms = max_drift_ms
     result.cut_mismatch = cut_mismatch
+    result.segments = []
+    result.piecewise = False
     result.notes.append(
         f"頭中尾多點校正（{len(inliers)}/{len(matched)} 點吻合，跨度 {span_min:.1f} 分鐘，最大殘差 {max_drift_ms:.0f} ms）。"
     )
     if cut_mismatch:
         result.notes.append("注意：部分區間殘差超過 180 ms，兩邊可能有剪輯版本差異（增減片段或過場長短不同）。")
     return _fill_sync(result, track_id)
+
+
+@dataclass
+class WalkFit:
+    """三點鎖定往後走的結果。沒鎖成時 offset、ratio 維持呼叫端傳來的初步對齊。"""
+
+    points: list[CheckpointResult] = field(default_factory=list)
+    segments: list[AlignSegment] = field(default_factory=list)
+    piecewise: bool = False
+    offset: float = 0.0
+    ratio: float = 1.0
+    notes: list[str] = field(default_factory=list)
+    locked: bool = False
+
+
+def _walk_bounds(
+    ext_duration: float | None,
+    movie_duration: float | None,
+    offset: float,
+    ratio: float,
+    start_ext: float,
+) -> tuple[float, float] | None:
+    safe = max(float(ratio), 0.5)
+    ends: list[float] = []
+    if ext_duration is not None and ext_duration > 0:
+        ends.append(float(ext_duration))
+    if movie_duration is not None and movie_duration > 0:
+        est = (float(movie_duration) - float(offset)) / safe
+        if est > 0:
+            ends.append(est)
+    if not ends:
+        return None
+    hi = min(ends)
+    lo = max(float(start_ext), 0.0, -float(offset) / safe)
+    if hi - lo < 75.0:
+        return None
+    return lo, hi
+
+
+def _effect_buckets(lo: float, hi: float) -> list[float]:
+    times: list[float] = []
+    cursor = float(lo)
+    while cursor + 12.0 <= hi:
+        times.append(cursor)
+        cursor += EFFECT_BUCKET_S
+    return times
+
+
+def _fit_segment_inliers(
+    points: list[CheckpointResult],
+    *,
+    hint_ratio: float | None = None,
+    tol_s: float = DRIFT_BREAK_S,
+) -> tuple[float, float] | None:
+    """用一組共同音效點做加權線性擬合。跨度短時優先沿用既有穩定速度比，避免 3 點雜訊擬出誇張斜率。"""
+    if len(points) < 3:
+        return None
+    xs = np.array([p.ext_time for p in points], dtype=np.float64)
+    ys = np.array([p.mkv_time for p in points], dtype=np.float64)
+    span = float(np.max(xs) - np.min(xs))
+    if span < LOCK_SPAN_S:
+        return None
+    weights = np.array([max(p.score, 0.1) ** 2 for p in points], dtype=np.float64)
+    weight_sum = float(np.sum(weights))
+    mean_x = float(np.sum(weights * xs)) / weight_sum
+    mean_y = float(np.sum(weights * ys)) / weight_sum
+    variance = float(np.sum(weights * ((xs - mean_x) ** 2)))
+    if variance <= 1e-9:
+        return None
+    raw = float(np.sum(weights * (xs - mean_x) * (ys - mean_y))) / variance
+    candidates: list[float] = []
+    if hint_ratio is not None and MIN_RATIO <= hint_ratio <= MAX_RATIO and span < 300.0:
+        candidates.append(float(hint_ratio))
+    if MIN_RATIO <= raw <= MAX_RATIO:
+        snapped = snap_film_ratio(raw, span, tol_seconds=0.030)
+        candidates.append(float(snapped))
+        candidates.append(float(raw))
+    elif hint_ratio is not None and MIN_RATIO <= hint_ratio <= MAX_RATIO:
+        if float(hint_ratio) not in candidates:
+            candidates.append(float(hint_ratio))
+    for ratio in candidates:
+        fitted_offset = mean_y - ratio * mean_x
+        residual = ys - (fitted_offset + ratio * xs)
+        if float(np.max(np.abs(residual))) <= tol_s:
+            return float(fitted_offset), float(ratio)
+    return None
+
+
+def _fit_three(points: list[CheckpointResult], *, hint_ratio: float | None = None) -> tuple[float, float] | None:
+    """三個音效點要跨過 30 秒，而且每一點都落在同一條 40ms 以內的線上。"""
+    if len(points) != 3:
+        return None
+    return _fit_segment_inliers(points, hint_ratio=hint_ratio, tol_s=DRIFT_BREAK_S)
+
+
+def _strongest_hit_offset(pcm: np.ndarray) -> float:
+    """這段音訊裡最強的音效時刻（秒）。沒有明顯敲擊時用中間。"""
+    audio = np.asarray(pcm)
+    dur = len(audio) / SAMPLE_RATE
+    if dur < 1.0:
+        return dur * 0.5
+    if audio.ndim == 2:
+        wave = audio.mean(axis=1)
+    else:
+        wave = audio
+    flux = _spectral_flux(np.asarray(wave, dtype=np.float64))
+    hits = _hit_feature(flux)
+    series = hits if hits is not None else flux
+    if len(series) < 3:
+        return dur * 0.5
+    margin = int(0.3 * ENV_HZ)
+    if len(series) > 2 * margin + 1:
+        offset = margin
+        view = series[margin:-margin]
+    else:
+        offset = 0
+        view = series
+    return float((offset + int(np.argmax(view))) / ENV_HZ)
+
+
+def _crop_around_hit(pcm: np.ndarray) -> tuple[float, np.ndarray]:
+    """回傳（片段起點秒, 以最強音效為中心的約 16 秒）。"""
+    dur = len(pcm) / SAMPLE_RATE
+    if dur <= EFFECT_PROBE_S + 0.5:
+        return 0.0, pcm
+    peak = _strongest_hit_offset(pcm)
+    local = min(max(0.0, peak - EFFECT_PROBE_S / 2.0), dur - EFFECT_PROBE_S)
+    start = int(round(local * SAMPLE_RATE))
+    end = int(round((local + EFFECT_PROBE_S) * SAMPLE_RATE))
+    return local, pcm[start:end]
+
+
+def _mark_residual(point: CheckpointResult, offset: float, ratio: float) -> float:
+    residual_ms = float((point.mkv_time - (offset + ratio * point.ext_time)) * 1000.0)
+    point.residual_ms = residual_ms
+    point.inlier = abs(residual_ms) <= DRIFT_BREAK_S * 1000.0
+    return residual_ms
+
+
+def walk_locked_points(
+    candidates: list[float],
+    measure,
+    *,
+    offset: float,
+    ratio: float,
+    ext_duration: float,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> WalkFit:
+    """先鎖三個吻合的音效點，沿這條線往後。偏差超過 40ms 的點不拿來續用，改從它重鎖三點。
+
+    measure(bucket_start, offset, ratio, label) 回傳共同音效點，或 None。
+    回傳的 ext_time 可以落在 bucket 裡面，不必等於 bucket_start。
+    """
+    fit = WalkFit(offset=float(offset), ratio=float(ratio))
+    if len(candidates) < 3:
+        return fit
+
+    search_offset = float(offset)
+    search_ratio = float(ratio)
+    pending: list[CheckpointResult] = []
+    seg_inliers: list[CheckpointResult] = []
+    drift_buffer: list[CheckpointResult] = []
+    segments: list[AlignSegment] = []
+    locked = False
+    seg_start = 0.0
+    last_good = -1.0e9
+    open_restart = 0.0
+    open_offset = float(offset)
+    open_ratio = float(ratio)
+    open_locks: tuple[float, ...] = ()
+    lock_serial = 0
+    total = len(candidates)
+
+    def report(index: int, message: str, log_it: bool) -> None:
+        if on_status is None:
+            return
+        percent = 78 + int((index + 1) / total * 20)
+        on_status(min(98, percent), message, log_it)
+
+    def remember(point: CheckpointResult) -> None:
+        if all(existing is not point for existing in fit.points):
+            fit.points.append(point)
+
+    def adopt(trio: list[CheckpointResult], fitted_offset: float, fitted_ratio: float) -> None:
+        nonlocal locked, search_offset, search_ratio, last_good
+        nonlocal open_offset, open_ratio, open_locks, lock_serial, pending, seg_inliers, drift_buffer
+        for point in trio:
+            lock_serial += 1
+            point.label = f"鎖定{lock_serial}"
+            _mark_residual(point, fitted_offset, fitted_ratio)
+            remember(point)
+        earlier = [point for point in pending if all(point is not chosen for chosen in trio)]
+        for point in earlier:
+            point.label = "未採用"
+            _mark_residual(point, fitted_offset, fitted_ratio)
+            remember(point)
+        pending = []
+        seg_inliers = list(trio)
+        drift_buffer = []
+        locked = True
+        search_offset = fitted_offset
+        search_ratio = fitted_ratio
+        open_offset = fitted_offset
+        open_ratio = fitted_ratio
+        open_locks = tuple(point.ext_time for point in trio)
+        last_good = trio[-1].ext_time
+        clocks = "、".join(sample_clock(point.ext_time) for point in trio)
+        report(min(total - 1, lock_serial), f"已鎖定 3 個音效點（{clocks}），往後比對", True)
+
+    index = 0
+    while index < total:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        bucket = candidates[index]
+        if locked and bucket + 8.0 < last_good:
+            index += 1
+            continue
+        if pending and bucket < pending[-1].ext_time + LOCK_GAP_S:
+            index += 1
+            continue
+        report(index, f"正在比對音效點 {sample_clock(bucket)}", False)
+        point = measure(bucket, search_offset, search_ratio, "音效")
+        index += 1
+        if point is None or point.score < LOCK_SCORE or not np.isfinite(point.ext_time):
+            continue
+        if pending and point.ext_time - pending[-1].ext_time < LOCK_GAP_S:
+            if point.score > pending[-1].score:
+                old = pending[-1]
+                fit.points = [existing for existing in fit.points if existing is not old]
+                pending[-1] = point
+                remember(point)
+            continue
+        if locked and point.ext_time < last_good + LOCK_GAP_S:
+            continue
+
+        if not locked:
+            remember(point)
+            pending.append(point)
+            hint_r = open_ratio if segments else None
+            while len(pending) >= 3:
+                trio = pending[-3:]
+                fitted = _fit_three(trio, hint_ratio=hint_r)
+                if fitted is None:
+                    dropped = pending.pop(0)
+                    dropped.label = "未採用"
+                    remember(dropped)
+                    continue
+                adopt(trio, fitted[0], fitted[1])
+                break
+            continue
+
+        residual_ms = _mark_residual(point, open_offset, open_ratio)
+        if abs(residual_ms) <= DRIFT_BREAK_S * 1000.0:
+            # 若前一點只是單點雜訊，維持原段不切斷
+            drift_buffer = []
+            point.label = "沿用"
+            remember(point)
+            last_good = point.ext_time
+            seg_inliers.append(point)
+            refined = _fit_segment_inliers(seg_inliers, hint_ratio=None, tol_s=DRIFT_BREAK_S)
+            if refined is not None:
+                open_offset, open_ratio = refined
+                search_offset, search_ratio = refined
+                _mark_residual(point, open_offset, open_ratio)
+            continue
+
+        # 單一音效點偏離可能是配音干擾，需連續 2 點都超過 40ms 才確認切段重鎖
+        point.label = "偏差"
+        point.inlier = False
+        remember(point)
+        drift_buffer.append(point)
+        if len(drift_buffer) < 2:
+            continue
+
+        first_bad = drift_buffer[0]
+        if first_bad.ext_time > seg_start + 1.0:
+            segments.append(
+                AlignSegment(
+                    seg_start,
+                    float(first_bad.ext_time),
+                    open_offset,
+                    open_ratio,
+                    lock_times=open_locks,
+                    restart_ms=open_restart,
+                )
+            )
+            seg_start = float(first_bad.ext_time)
+        open_restart = first_bad.residual_ms
+        locked = False
+        pending = list(drift_buffer)
+        drift_buffer = []
+        seg_inliers = []
+        search_offset = float(point.mkv_time - open_ratio * point.ext_time)
+        search_ratio = open_ratio
+        report(index - 1, "連續偏差超過 40ms，重新找 3 個音效點", True)
+
+    failed_relock = locked is False and bool(segments)
+    if locked:
+        end = max(float(ext_duration), last_good)
+        if end <= seg_start:
+            end = seg_start + 0.001
+        segments.append(
+            AlignSegment(
+                seg_start,
+                end,
+                open_offset,
+                open_ratio,
+                lock_times=open_locks,
+                restart_ms=open_restart,
+            )
+        )
+    elif failed_relock:
+        segments[-1].ext_end = max(float(ext_duration), segments[-1].ext_end, seg_start)
+        held_offset = segments[-1].offset
+        held_ratio = segments[-1].ratio
+        for point in pending:
+            residual_ms = _mark_residual(point, held_offset, held_ratio)
+            if abs(residual_ms) > DRIFT_BREAK_S * 1000.0:
+                point.label = "偏差"
+                point.inlier = False
+            remember(point)
+
+    if not segments:
+        if fit.points:
+            fit.notes.append("沒有三個共同音效點能落在同一條 40ms 以內的線上，維持初步對齊。")
+        return fit
+
+    segments[0].ext_start = 0.0
+    if float(ext_duration) > segments[-1].ext_end:
+        segments[-1].ext_end = float(ext_duration)
+    merged: list[AlignSegment] = []
+    for seg in segments:
+        _fill_segment(seg)
+        if not merged:
+            merged.append(seg)
+            continue
+        prev = merged[-1]
+        boundary = seg.ext_start
+        predicted = prev.offset + prev.ratio * boundary
+        actual = seg.offset + seg.ratio * boundary
+        if (not seg.cut) and abs(prev.ratio - seg.ratio) < 5e-5 and abs(predicted - actual) <= 0.040:
+            prev.ext_end = seg.ext_end
+            continue
+        merged.append(seg)
+
+    # 若全長所有音效點其實可用單一直線解釋（>=80% 點落在 60ms 內且無連續 3 點偏離），優先收斂為單一全域對齊
+    if len(merged) >= 2 and len(fit.points) >= 6:
+        global_fit = _fit_checkpoints(list(fit.points), inlier_tol_s=0.060)
+        if global_fit is not None:
+            g_off, g_rat, g_mask, _g_max, _g_cut = global_fit
+            inlier_ratio = sum(1 for ok in g_mask if ok) / len(g_mask)
+            max_bad_run = 0
+            cur_bad_run = 0
+            for ok in g_mask:
+                if ok:
+                    cur_bad_run = 0
+                else:
+                    cur_bad_run += 1
+                    if cur_bad_run > max_bad_run:
+                        max_bad_run = cur_bad_run
+            if inlier_ratio >= 0.80 and max_bad_run < 3:
+                for pt in fit.points:
+                    _mark_residual(pt, g_off, g_rat)
+                merged = [
+                    _fill_segment(
+                        AlignSegment(
+                            0.0,
+                            max(float(ext_duration), merged[-1].ext_end),
+                            g_off,
+                            g_rat,
+                            lock_times=merged[0].lock_times,
+                        )
+                    )
+                ]
+
+    fit.segments = merged
+    fit.piecewise = len(merged) >= 2
+    fit.locked = True
+    fit.offset = merged[0].offset
+    fit.ratio = merged[0].ratio
+    clocks = "、".join(sample_clock(t) for t in merged[0].lock_times[:3])
+    if fit.piecewise:
+        fit.notes.append(f"先鎖定 3 個音效點（{clocks}），往後比對，偏差超過 40ms 就重鎖三個音效點。")
+        holder = AlignResult(
+            offset=fit.offset,
+            ratio=fit.ratio,
+            score=0.0,
+            prominence=0.0,
+            window_seconds=0.0,
+            accepted=True,
+            overlap_seconds=0.0,
+            band_scores={},
+            speech_score=None,
+            delay_ms=0,
+            ratio_num=1,
+            ratio_den=1,
+            sync="",
+            notes=[],
+            segments=merged,
+            piecewise=True,
+        )
+        fit.notes.append(segment_summary_text(holder) + "。")
+        fit.notes.append("另存時每一段用自己的偏移和速度比。")
+    elif failed_relock:
+        fit.notes.append(f"先鎖定 3 個音效點（{clocks}）。")
+    else:
+        fit.notes.append(f"先鎖定 3 個音效點（{clocks}），往後比對都在 40ms 以內，整軌用同一組偏移和速度比。")
+    if failed_relock:
+        fit.notes.append("偏差超過 40ms 之後，沒有再鎖定到三個音效點，上一段維持到結尾。")
+    return fit
+
+
+def _apply_walk_fit(result: AlignResult, fit: WalkFit, track_id: int) -> AlignResult:
+    if fit.points:
+        result.checkpoints = fit.points
+    result.notes.extend(fit.notes)
+    if not fit.locked:
+        return _fill_sync(result, track_id)
+    result.offset = fit.offset
+    result.ratio = fit.ratio
+    inliers = [point for point in fit.points if point.inlier]
+    if inliers:
+        result.max_drift_ms = max(abs(point.residual_ms) for point in inliers)
+    result.cut_mismatch = any(abs(seg.restart_ms) > 180.0 for seg in fit.segments)
+    result.segments = list(fit.segments) if fit.piecewise else []
+    result.piecewise = fit.piecewise
+    if result.cut_mismatch:
+        result.notes.append("注意：有音效點偏差超過 180 ms，兩邊可能有剪輯版本差異。")
+    return _fill_sync(result, track_id)
+
+
+def _measure_effect_pcm(
+    mkv_pcm: np.ndarray,
+    ext_pcm: np.ndarray,
+    bucket_start: float,
+    offset: float,
+    ratio: float,
+    label: str,
+) -> CheckpointResult | None:
+    ext_dur = len(ext_pcm) / SAMPLE_RATE
+    bucket_len = min(EFFECT_BUCKET_S, ext_dur - bucket_start)
+    if bucket_len < 8.0:
+        return None
+    e0 = int(round(bucket_start * SAMPLE_RATE))
+    e1 = int(round((bucket_start + bucket_len) * SAMPLE_RATE))
+    local, probe = _crop_around_hit(ext_pcm[e0:e1])
+    ext_start = bucket_start + local
+    probe_len = len(probe) / SAMPLE_RATE
+    best: CheckpointResult | None = None
+    for margin in (22.0, 60.0):
+        mkv_start = max(0.0, offset + ratio * ext_start - margin)
+        mkv_len = probe_len * max(ratio, 0.5) + 2.0 * margin
+        m0 = int(round(mkv_start * SAMPLE_RATE))
+        m1 = min(len(mkv_pcm), int(round((mkv_start + mkv_len) * SAMPLE_RATE)))
+        if m1 - m0 < int(SAMPLE_RATE * 6):
+            continue
+        found = _measure_checkpoint_pcm(mkv_pcm[m0:m1], mkv_start, probe, ext_start, ratio, label)
+        if found is None:
+            continue
+        if best is None or found.score > best.score:
+            best = found
+        if found.score >= LOCK_SCORE:
+            break
+    return best
+
+
+def _walk_pcm_result(
+    result: AlignResult,
+    mkv_pcm: np.ndarray,
+    ext_pcm: np.ndarray,
+    track_id: int,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    ext_dur = len(ext_pcm) / SAMPLE_RATE
+    mkv_dur = len(mkv_pcm) / SAMPLE_RATE
+    bounds = _walk_bounds(ext_dur, mkv_dur, result.offset, result.ratio, result.sample_start_ext)
+    if bounds is None:
+        return _fill_sync(result, track_id)
+    candidates = _effect_buckets(*bounds)
+    if len(candidates) < 3:
+        return _fill_sync(result, track_id)
+    if on_status is not None:
+        on_status(76, f"初步對齊完成，正在鎖定 3 個音效點並往後比對，約 {len(candidates)} 個音效點…", True)
+
+    def measure(bucket: float, offset: float, ratio: float, label: str) -> CheckpointResult | None:
+        return _measure_effect_pcm(mkv_pcm, ext_pcm, bucket, offset, ratio, label)
+
+    fit = walk_locked_points(
+        candidates,
+        measure,
+        offset=result.offset,
+        ratio=result.ratio,
+        ext_duration=ext_dur,
+        on_status=on_status,
+        cancel=cancel,
+    )
+    return _apply_walk_fit(result, fit, track_id)
 
 
 def align_progressive_pcm(
@@ -2007,7 +2812,7 @@ def align_progressive_pcm(
                 result.notes = notes + [f"{label}對上了。"]
             else:
                 result.notes = [f"使用{label}對齊。"]
-            checkpoints = plan_checkpoints(ext_dur, mkv_dur, result.offset, result.ratio)
+            checkpoints = plan_checkpoints(ext_dur, mkv_dur, result.offset, result.ratio, result.sample_start_ext)
             if checkpoints:
                 cur_offset, cur_ratio = result.offset, result.ratio
                 matched: list[CheckpointResult] = []
@@ -2034,7 +2839,7 @@ def align_progressive_pcm(
                         if interim is not None:
                             cur_offset, cur_ratio = interim[0], interim[1]
                 if len(matched) >= 2:
-                    result = _apply_checkpoint_fit(result, matched, track_id)
+                    result = _apply_checkpoint_fit(result, matched, track_id, ext_duration=ext_dur)
             return _fill_sync(result, track_id)
         if index + 1 < len(steps):
             nxt = window_label(steps[index + 1])
@@ -2059,16 +2864,22 @@ def _decode_pcm(
     audio_index: int,
     cancel: threading.Event | None,
     start: float = 0.0,
+    accurate: bool = False,
 ) -> np.ndarray:
     if not Path(ffmpeg).is_file() and which(ffmpeg) is None:
         raise AlignError(f"找不到 ffmpeg：{ffmpeg}")
     cmd = [ffmpeg, "-v", "error"]
-    if start > 0.0005:
+    # -ss 放在 -i 前面會直接跳到容器時間軸；從 0:00 或 accurate 模式解碼時必須加 aresample=async=1:first_pts=0
+    # 以保留 MKV 音軌原本的容器開頭延遲（避免主對齊與頭中尾抽樣差一個音軌 PTS 延遲）。
+    if start > 0.0005 and not accurate:
         cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", str(path)])
+    if start > 0.0005 and accurate:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-t", f"{duration:.3f}", "-map", f"0:a:{audio_index}"])
+    if start <= 0.0005 or accurate:
+        cmd.extend(["-af", "aresample=async=1:first_pts=0"])
     cmd.extend([
-        "-i", str(path),
-        "-t", f"{duration:.3f}",
-        "-map", f"0:a:{audio_index}",
         "-ac", "2",
         "-ar", str(SAMPLE_RATE),
         "-f", "f32le",
@@ -2141,7 +2952,7 @@ def _verify_checkpoints_files(
 ) -> AlignResult:
     m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, movie)
     e_dur = external_duration if (external_duration and external_duration > 0) else probe_media_duration(ffmpeg, external)
-    checkpoints = plan_checkpoints(e_dur, m_dur, result.offset, result.ratio)
+    checkpoints = plan_checkpoints(e_dur, m_dur, result.offset, result.ratio, result.sample_start_ext)
     if not checkpoints:
         return _fill_sync(result, external_track_id)
 
@@ -2188,9 +2999,16 @@ def _verify_checkpoints_files(
                 cur_offset, cur_ratio = interim[0], interim[1]
 
     if len(matched) >= 2:
-        return _apply_checkpoint_fit(result, matched, external_track_id)
+        return _apply_checkpoint_fit(result, matched, external_track_id, ext_duration=e_dur)
     result.checkpoints = matched
     return _fill_sync(result, external_track_id)
+
+
+def _place_sample(result: AlignResult, start_mkv: float, start_ext: float, track_id: int) -> AlignResult:
+    result.offset = lift_sample_offset(result.offset, result.ratio, start_mkv, start_ext)
+    result.sample_start_mkv = float(start_mkv)
+    result.sample_start_ext = float(start_ext)
+    return _fill_sync(result, track_id)
 
 
 def align_files(
@@ -2204,22 +3022,45 @@ def align_files(
     external_duration: float | None = None,
     on_status=None,
     cancel: threading.Event | None = None,
+    start_mkv: float = 0.0,
+    start_ext: float = 0.0,
+    windows: list[float] | tuple[float, ...] | None = None,
+    full_span: bool = False,
 ) -> AlignResult:
+    start_mkv = max(0.0, float(start_mkv))
+    start_ext = max(0.0, float(start_ext))
+    requested = None if windows is None else [float(step) for step in windows if float(step) > 0]
+    if not full_span and windows is not None and (not requested or max(requested) < MIN_OVERLAP_S):
+        raise AlignError(f"比對區間至少要 {int(MIN_OVERLAP_S)} 秒。")
+
     m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, Path(movie))
     e_dur = (
         external_duration
         if (external_duration and external_duration > 0)
         else probe_media_duration(ffmpeg, Path(external))
     )
-    known = [value for value in (m_dur, e_dur) if value and value > 0]
-    windows = plan_windows(min(known) if known else None)
+    remain_m = None if not (m_dur and m_dur > 0) else m_dur - start_mkv
+    remain_e = None if not (e_dur and e_dur > 0) else e_dur - start_ext
+    known = [value for value in (remain_m, remain_e) if value is not None]
+    if known and min(known) < MIN_OVERLAP_S:
+        raise AlignError(f"取樣起點之後剩下的音訊不到 {int(MIN_OVERLAP_S)} 秒，請把起點往前移。")
+    if full_span:
+        requested = [hard_span_length(remain_m, remain_e)]
+    planned = plan_windows(min(known) if known else None, requested)
+    if not planned:
+        raise AlignError("音訊太短，無法對齊")
     notes: list[str] = []
+    if requested is not None and planned[-1] + 0.75 < max(requested):
+        notes.append(f"起點之後只剩 {window_span_text(planned[-1])}，比對區間已縮短。")
     best: AlignResult | None = None
-    total = len(windows)
-    for index, window in enumerate(windows):
+    total = len(planned)
+    for index, window in enumerate(planned):
         if cancel is not None and cancel.is_set():
             raise Cancelled()
-        label = window_label(window)
+        if full_span and not known and abs(window - 24.0 * 3600.0) < 1.0:
+            label = "艱困比對整段音軌"
+        else:
+            label = sample_range_label(window, start_mkv, start_ext, full_span=full_span)
         if on_status is not None:
             on_status(int(index / max(1, total) * 72), f"解碼並比對{label}", True)
 
@@ -2230,7 +3071,13 @@ def align_files(
             on_status(int(min(74, frac * 74)), f"正在比對{_label}，速率 {ratio:.4f}", False)
 
         mkv_pcm = _decode_pcm(
-            ffmpeg, Path(movie), duration=window, audio_index=movie_track.ffmpeg_index, cancel=cancel
+            ffmpeg,
+            Path(movie),
+            duration=window,
+            audio_index=movie_track.ffmpeg_index,
+            cancel=cancel,
+            start=start_mkv,
+            accurate=True,
         )
         ext_pcm = _decode_pcm(
             ffmpeg,
@@ -2238,6 +3085,8 @@ def align_files(
             duration=window,
             audio_index=external_track.ffmpeg_index,
             cancel=cancel,
+            start=start_ext,
+            accurate=True,
         )
         got = min(len(mkv_pcm), len(ext_pcm)) / SAMPLE_RATE
         result = align_arrays(
@@ -2248,11 +3097,20 @@ def align_files(
             on_ratio=on_ratio,
         )
         result.window_seconds = got
+        result.full_span = full_span
+        del mkv_pcm, ext_pcm
+        result = _place_sample(result, start_mkv, start_ext, external_track.track_id)
         if result.accepted:
-            if notes:
-                result.notes = notes + [f"{label}對上了。"]
+            done_label = sample_range_label(got, start_mkv, start_ext, full_span=full_span)
+            if full_span:
+                done = f"使用{done_label}。"
+            elif start_mkv > 0.5 or start_ext > 0.5:
+                done = f"從參考 {sample_clock(start_mkv)}、外部 {sample_clock(start_ext)} 起，比對 {window_span_text(got)}。"
+            elif notes:
+                done = f"{done_label}對上了。"
             else:
-                result.notes = [f"使用{label}對齊。"]
+                done = f"使用{done_label}對齊。"
+            result.notes = notes + [done]
             return _verify_checkpoints_files(
                 result,
                 ffmpeg=ffmpeg,
@@ -2266,21 +3124,132 @@ def align_files(
                 on_status=on_status,
                 cancel=cancel,
             )
-        if index + 1 < len(windows) and got + 0.75 >= window:
-            nxt = window_label(windows[index + 1])
+        if index + 1 < len(planned) and got + 0.75 >= window:
+            nxt = sample_range_label(planned[index + 1], start_mkv, start_ext, full_span=full_span)
             notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}），改比對{nxt}。")
             best = result
             continue
-        notes.append(f"{label}沒有穩定重合（分數 {result.score:.2f}）。")
+        fail = f"{label}沒有穩定重合（分數 {result.score:.2f}）。"
+        if full_span:
+            fail += "可改起點，跳過片頭廣告再試。"
+        elif requested is not None:
+            fail += "可改起點或加長比對區間再試。"
+        notes.append(fail)
         best = result
         best.notes = list(notes)
         best.accepted = False
-        return _fill_sync(best, external_track.track_id)
+        return best
     if best is None:
         raise AlignError("音訊太短，無法對齊")
     best.notes = notes
     best.accepted = False
-    return _fill_sync(best, external_track.track_id)
+    return _place_sample(best, start_mkv, start_ext, external_track.track_id)
+
+
+def read_timestamp_v2(path: Path) -> list[float]:
+    values: list[float] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        values.append(float(text))
+    return values
+
+
+def write_timestamp_v2(path: Path, times_ms: list[float]) -> None:
+    lines = ["# timestamp format v2"]
+    previous = -1.0e18
+    for value in times_ms:
+        if value < 0.0:
+            value = 0.0
+        if value <= previous:
+            value = previous + 0.001
+        previous = value
+        lines.append(f"{value:.6f}")
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def render_aligned_external(
+    mkvmerge: str,
+    external: Path,
+    track_id: int,
+    segments: list[AlignSegment],
+    work_dir: Path,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """把外部音軌複製成一條，再依錨點分段改寫每個封包的時間戳。不重新編碼。"""
+    if len(segments) < 2:
+        raise AlignError("沒有可分段的錨點")
+    extract = find_mkvextract(mkvmerge)
+    if not Path(extract).is_file() and which(extract) is None:
+        raise AlignError(f"找不到 mkvextract：{extract}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    plain = work_dir / "plain.mka"
+    stamps = work_dir / "timestamps.txt"
+    mapped_path = work_dir / "mapped.txt"
+    aligned = work_dir / "aligned.mka"
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    # 時間戳參數是「軌號:檔名」。Windows 路徑裡的磁碟機冒號會被切開，所以檔名用工作目錄裡的相對路徑。
+    run_mkvmerge(
+        [
+            mkvmerge,
+            "--ui-language", "en",
+            "--output-charset", "UTF-8",
+            "-o", "plain.mka",
+            "--audio-tracks", str(track_id),
+            "--no-video",
+            "--no-subtitles",
+            "--no-chapters",
+            "--no-attachments",
+            "--no-buttons",
+            "--no-global-tags",
+            str(external),
+        ],
+        cancel=cancel,
+        cwd=work_dir,
+    )
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    proc = subprocess.run(
+        [extract, "plain.mka", "timestamps_v2", "0:timestamps.txt"],
+        capture_output=True,
+        creationflags=no_window_flags(),
+        cwd=str(work_dir),
+    )
+    if proc.returncode != 0 or not stamps.is_file():
+        err = proc.stderr.decode("utf-8", "replace").strip() or proc.stdout.decode("utf-8", "replace").strip()
+        raise AlignError(err or "mkvextract 沒有寫出時間戳")
+    original = read_timestamp_v2(stamps)
+    if len(original) < 2:
+        raise AlignError("外部音軌沒有足夠的音訊封包")
+    mapped = map_packet_ms(original, segments)
+    # mkvmerge timestamp v2 不允許負數時間戳；若開頭為負偏移，先整體平移到 >= 0 再用 --sync 負延遲裁切
+    shift_ms = 0.0
+    if mapped and mapped[0] < 0.0:
+        shift_ms = -mapped[0]
+        mapped = [value + shift_ms for value in mapped]
+    write_timestamp_v2(mapped_path, mapped)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    mux_args = [
+        mkvmerge,
+        "--ui-language", "en",
+        "--output-charset", "UTF-8",
+        "-o", "aligned.mka",
+        "--timestamps", "0:mapped.txt",
+    ]
+    if shift_ms > 0.0:
+        mux_args.extend(["--sync", f"0:{-int(round(shift_ms))}"])
+    mux_args.append("plain.mka")
+    run_mkvmerge(
+        mux_args,
+        cancel=cancel,
+        cwd=work_dir,
+    )
+    if not aligned.is_file() or aligned.stat().st_size <= 0:
+        raise AlignError("分段時間戳沒有寫出音軌")
+    return aligned
 
 
 def build_output_path(movie: Path, suffix: str = "_aligned") -> Path:
@@ -2437,13 +3406,19 @@ def _close_pipes(proc: subprocess.Popen) -> None:
             continue
 
 
-def run_mkvmerge(args: list[str], on_line=None, cancel: threading.Event | None = None) -> str:
+def run_mkvmerge(
+    args: list[str],
+    on_line=None,
+    cancel: threading.Event | None = None,
+    cwd: Path | None = None,
+) -> str:
     proc = subprocess.Popen(
         args,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
         creationflags=no_window_flags(),
+        cwd=None if cwd is None else str(cwd),
     )
     assert proc.stdout is not None
     lines: list[str] = []

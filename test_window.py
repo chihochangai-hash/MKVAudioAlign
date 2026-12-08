@@ -12,7 +12,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QLineEdit
 
-from align_logic import AlignResult, AudioTrack, CheckpointResult, MediaInfo, SubtitleTrack, TrackInfo
+from align_logic import (
+    AlignResult,
+    AlignSegment,
+    AudioTrack,
+    CheckpointResult,
+    MediaInfo,
+    SubtitleTrack,
+    TrackInfo,
+)
 from align_app import LanguageRuleDialog, MainWindow, MuxDialog, SettingsDialog
 
 APP = QApplication.instance() or QApplication([])
@@ -101,6 +109,66 @@ class WindowTests(unittest.TestCase):
         self.window.show_result(_result(False))
         self.assertFalse(self.window.save_button.isEnabled())
         self.assertIn("沒有把握", self.window.warning_label.text())
+
+    def test_piecewise_result_shows_each_span(self) -> None:
+        result = _result(True)
+        result.piecewise = True
+        result.segments = [
+            AlignSegment(0.0, 600.0, 1.25, 1.0, 1, 1),
+            AlignSegment(600.0, 1200.0, 1.25, 25 / 24, 25, 24),
+        ]
+        self.window.show_result(result)
+        self.assertIn("多區段", self.window.formula_value.text())
+        self.assertIn("多區段", self.window.checkpoint_value.text())
+        self.assertIn("共同音效錨點", self.window.checkpoint_value.text())
+        self.assertIn("25/24", self.window.formula_value.text())
+        self.assertIn("10:00", self.window.sync_edit.text())
+        self.assertIn("分成 2 段", self.window.warning_label.text())
+
+    def test_hard_align_uses_the_whole_span(self) -> None:
+        self.assertFalse(self.window.hard_align_check.isChecked())
+        self.assertTrue(self.window.sample_len_min.isEnabled())
+        self.window.hard_align_check.setChecked(True)
+        self.assertFalse(self.window.sample_len_min.isEnabled())
+        self.assertFalse(self.window.sample_preset_buttons[10].isEnabled())
+        self.assertIn("結尾", self.window.sample_hint.text())
+        self.window.settings.sync()
+        again = MainWindow(settings_path=str(self.root / "settings.ini"))
+        try:
+            self.assertTrue(again.hard_align_check.isChecked())
+            self.assertFalse(again.sample_len_sec.isEnabled())
+        finally:
+            again.close()
+            again.deleteLater()
+            APP.processEvents()
+
+    def test_sample_span_is_typed_and_presets_fill_it(self) -> None:
+        self.assertEqual(self.window.sample_span(), (0.0, 0.0, 300.0))
+        self.window.sample_preset_buttons[10].click()
+        self.assertEqual(self.window.sample_len_min.value(), 10)
+        self.assertEqual(self.window.sample_len_sec.value(), 0)
+        self.window.sample_mkv_min.setValue(5)
+        self.window.sample_mkv_sec.setValue(30)
+        self.window.sample_ext_min.setValue(0)
+        self.window.sample_ext_sec.setValue(0)
+        self.window.sample_len_min.setValue(12)
+        self.window.sample_len_sec.setValue(15)
+        self.assertEqual(self.window.sample_span(), (330.0, 0.0, 735.0))
+        self.assertEqual(self.window.sample_hint.text(), "")
+        self.window.sample_len_min.setValue(0)
+        self.window.sample_len_sec.setValue(3)
+        self.assertIn("至少要 8 秒", self.window.sample_hint.text())
+        self.window.settings.sync()
+        again = MainWindow(settings_path=str(self.root / "settings.ini"))
+        try:
+            self.assertEqual(again.sample_mkv_min.value(), 5)
+            self.assertEqual(again.sample_mkv_sec.value(), 30)
+            self.assertEqual(again.sample_len_min.value(), 0)
+            self.assertEqual(again.sample_len_sec.value(), 3)
+        finally:
+            again.close()
+            again.deleteLater()
+            APP.processEvents()
 
     def test_empty_file_reports_identify_error(self) -> None:
         movie = self.root / "empty.mkv"
