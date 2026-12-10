@@ -3453,3 +3453,247 @@ def quote_command(args: list[str]) -> str:
         else:
             parts.append(text)
     return " ".join(parts)
+
+
+_AUDIO_BITRATE_RE = re.compile(r"Audio:[^\r\n]*?(\d+)\s*kb/s", re.IGNORECASE)
+_EXPORT_DIRECT_EXT = {
+    ".ac3", ".eac3", ".ec3", ".aac", ".m4a", ".m4b", ".mp3", ".mp2",
+    ".flac", ".wav", ".aif", ".aiff", ".ogg", ".opus", ".mka", ".dts",
+}
+
+
+def probe_audio_bitrate_kbps(ffmpeg: str, path: Path, audio_index: int = 0) -> int | None:
+    """從 ffmpeg 檔頭輸出讀取指定音軌的原始位元率（kb/s）。"""
+    resolved = str(Path(ffmpeg)) if Path(ffmpeg).is_file() else (which(ffmpeg) or "")
+    if not resolved:
+        return None
+    try:
+        proc = subprocess.run(
+            [resolved, "-hide_banner", "-i", str(path)],
+            capture_output=True,
+            timeout=15,
+            creationflags=no_window_flags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    stderr = proc.stderr.decode("utf-8", "replace")
+    audio_lines = [line for line in stderr.splitlines() if "Stream #" in line and "Audio:" in line]
+    if 0 <= audio_index < len(audio_lines):
+        match = _AUDIO_BITRATE_RE.search(audio_lines[audio_index])
+        if match:
+            value = int(match.group(1))
+            if value > 0:
+                return value
+    return None
+
+
+def native_audio_extension(external: Path, track: AudioTrack) -> str:
+    """決定另存對齊後外部音軌的副檔名：原檔已是音訊格式就保留原副檔名，否則依編碼選對應音訊副檔名。"""
+    ext = Path(external).suffix.lower()
+    if ext in _EXPORT_DIRECT_EXT:
+        return ext
+    codec = (track.codec or "").lower()
+    if "e-ac-3" in codec or "eac3" in codec:
+        return ".eac3"
+    if "ac-3" in codec or "ac3" in codec:
+        return ".ac3"
+    if "flac" in codec:
+        return ".flac"
+    if "opus" in codec:
+        return ".opus"
+    if "vorbis" in codec:
+        return ".ogg"
+    if "mp3" in codec or "mpeg-1 layer 3" in codec or "l3" in codec:
+        return ".mp3"
+    if "alac" in codec or "aac" in codec:
+        return ".m4a"
+    if "pcm" in codec:
+        return ".wav"
+    if "dts" in codec or "dca" in codec:
+        return ".dts"
+    return ".mka"
+
+
+def build_audio_output_path(external: Path, track: AudioTrack, suffix: str = "_aligned") -> Path:
+    suffix = validate_suffix(suffix)
+    src = Path(external)
+    ext = native_audio_extension(src, track)
+    parent = src.parent
+    stem = src.stem
+    candidate = parent / f"{stem}{suffix}{ext}"
+    src_resolved = src.resolve()
+    number = 2
+    while candidate.exists() or _same_file(candidate, src_resolved):
+        candidate = parent / f"{stem}{suffix} ({number}){ext}"
+        number += 1
+        if number > 10000:
+            raise AlignError("找不到可用的輸出音軌檔名")
+    return candidate
+
+
+def _codec_encoder_for_mka(codec_lower: str, channels: int, br: int | None) -> list[str]:
+    multich = channels >= 6
+    if "e-ac-3" in codec_lower or "eac3" in codec_lower:
+        return ["-c:a", "eac3", "-b:a", f"{br or (640 if multich else 256)}k"]
+    if "ac-3" in codec_lower or "ac3" in codec_lower:
+        return ["-c:a", "ac3", "-b:a", f"{min(640, br or (448 if multich else 192))}k"]
+    if "aac" in codec_lower:
+        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
+    if "opus" in codec_lower:
+        return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
+    if "vorbis" in codec_lower:
+        return ["-c:a", "libvorbis", "-q:a", "6"]
+    if "mp3" in codec_lower or "layer 3" in codec_lower:
+        return ["-c:a", "libmp3lame", "-b:a", f"{min(320, br or 256)}k"]
+    if "pcm" in codec_lower:
+        return ["-c:a", "pcm_s16le"]
+    return ["-c:a", "flac"]
+
+
+def audio_encoder_args(ext: str, track: AudioTrack, bitrate_kbps: int | None = None) -> list[str]:
+    ext = ext.lower()
+    codec_lower = (track.codec or "").lower()
+    channels = int(track.channels or 2)
+    multich = channels >= 6
+    br = bitrate_kbps if (bitrate_kbps and bitrate_kbps > 0) else None
+
+    if ext == ".ac3":
+        return ["-c:a", "ac3", "-b:a", f"{min(640, br or (448 if multich else 192))}k"]
+    if ext in {".eac3", ".ec3"}:
+        return ["-c:a", "eac3", "-b:a", f"{br or (640 if multich else 256)}k"]
+    if ext == ".aac":
+        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
+    if ext in {".m4a", ".m4b"}:
+        if "alac" in codec_lower:
+            return ["-c:a", "alac"]
+        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
+    if ext == ".mp3":
+        return ["-c:a", "libmp3lame", "-b:a", f"{min(320, br or 256)}k"]
+    if ext == ".mp2":
+        return ["-c:a", "mp2", "-b:a", f"{min(384, br or 256)}k"]
+    if ext == ".flac":
+        return ["-c:a", "flac"]
+    if ext == ".wav":
+        return ["-c:a", "pcm_s16le"]
+    if ext in {".aif", ".aiff"}:
+        return ["-c:a", "pcm_s16be"]
+    if ext == ".opus":
+        return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
+    if ext == ".ogg":
+        if "opus" in codec_lower:
+            return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
+        return ["-c:a", "libvorbis", "-q:a", "6"]
+    if ext == ".dts":
+        return ["-c:a", "dca", "-strict", "-2", "-b:a", f"{br or (768 if multich else 384)}k"]
+    return _codec_encoder_for_mka(codec_lower, channels, br)
+
+
+def build_audio_export_command(
+    ffmpeg: str,
+    external: Path,
+    track: AudioTrack,
+    offset: float,
+    ratio: float,
+    output: Path,
+    *,
+    bitrate_kbps: int | None = None,
+) -> list[str]:
+    """組成 ffmpeg 命令，將外部音軌套用對齊後的 offset 與 ratio 並重新存成原音軌格式。"""
+    external_path = Path(external)
+    output_path = Path(output)
+    if _same_file(output_path, external_path.resolve()):
+        raise AlignError("輸出不能覆蓋原始外部音軌")
+    if not np.isfinite(offset) or not np.isfinite(ratio) or not (0.2 <= ratio <= 5.0):
+        raise AlignError("對齊偏移或速度比數值異常")
+
+    filters: list[str] = []
+    if abs(float(ratio) - 1.0) > 1e-6:
+        tempo = 1.0 / float(ratio)
+        while tempo < 0.5:
+            filters.append("atempo=0.5")
+            tempo /= 0.5
+        while tempo > 2.0:
+            filters.append("atempo=2.0")
+            tempo /= 2.0
+        filters.append(f"atempo={tempo:.8f}")
+
+    if offset > 0.0005:
+        delay_ms = int(round(float(offset) * 1000.0))
+        filters.append(f"adelay={delay_ms}:all=1")
+    elif offset < -0.0005:
+        trim_s = -float(offset)
+        filters.append(f"atrim=start={trim_s:.6f}")
+        filters.append("asetpts=PTS-STARTPTS")
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-v", "error",
+        "-progress", "pipe:1",
+        "-nostats",
+        "-i", str(external_path),
+        "-map", f"0:a:{track.ffmpeg_index}",
+        "-vn", "-sn", "-dn",
+    ]
+    if filters:
+        cmd.extend(["-af", ",".join(filters)])
+        cmd.extend(audio_encoder_args(output_path.suffix, track, bitrate_kbps))
+    elif external_path.suffix.lower() == output_path.suffix.lower():
+        cmd.extend(["-c:a", "copy"])
+    else:
+        cmd.extend(audio_encoder_args(output_path.suffix, track, bitrate_kbps))
+    cmd.append(str(output_path))
+    return cmd
+
+
+def run_ffmpeg_export(
+    args: list[str],
+    total_duration: float | None = None,
+    on_progress=None,
+    cancel: threading.Event | None = None,
+) -> None:
+    """執行 ffmpeg 音軌輸出並回報進度（0–100）。"""
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        creationflags=no_window_flags(),
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    err_box: list[bytes] = []
+
+    def drain() -> None:
+        err_box.append(proc.stderr.read())
+
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    code = 1
+    try:
+        for raw in proc.stdout:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                raise Cancelled()
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("out_time_us=") and total_duration and total_duration > 0 and on_progress is not None:
+                try:
+                    us = int(line.split("=", 1)[1])
+                    pct = max(0, min(99, int((us / 1_000_000.0) / total_duration * 100)))
+                    on_progress(pct)
+                except ValueError:
+                    pass
+            elif line == "progress=end" and on_progress is not None:
+                on_progress(100)
+        code = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        drainer.join(timeout=5)
+        _close_pipes(proc)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    if code != 0:
+        err = b"".join(err_box).decode("utf-8", "replace").strip()
+        raise AlignError(err or f"ffmpeg 結束碼 {code}")

@@ -22,6 +22,8 @@ from align_logic import (
     align_arrays,
     align_files,
     align_progressive_pcm,
+    build_audio_export_command,
+    build_audio_output_path,
     build_mux_command,
     build_output_path,
     find_ffmpeg,
@@ -40,6 +42,7 @@ from align_logic import (
     probe_tool,
     render_aligned_external,
     ratio_fraction,
+    run_ffmpeg_export,
     sample_range_label,
     sync_argument,
     validate_suffix,
@@ -868,6 +871,47 @@ class ToolTests(unittest.TestCase):
         self.assertLess(abs(result.ratio - 1.0), 0.0005, msg=repr(result))
         for cp in result.checkpoints:
             self.assertLess(abs(cp.residual_ms), 25.0, msg=repr(cp))
+
+    def test_export_aligned_audio_in_original_format_positive_and_negative(self) -> None:
+        # 測試 1：正偏移 +1.2s 且速度比 25/24 的 .ac3 輸出後，重新比對原 MKV 偏移應歸零、同速且保持 .ac3
+        eng = synth_program(36, dialogue_shift=0.0, dialogue_seed=3, noise_seed=71)
+        chi = synth_program(36, dialogue_shift=0.35, dialogue_seed=9, noise_seed=71)
+        ext_pcm = warp_pcm(chi, offset=1.2, ratio=25 / 24)
+        w_m, w_e = self.root / "m.wav", self.root / "e.wav"
+        write_wav(w_m, eng)
+        write_wav(w_e, ext_pcm)
+        movie_mkv = self.root / "movie.mkv"
+        dub_ac3 = self.root / "dub.ac3"
+        _run([self.ffmpeg, "-y", "-i", str(w_m), "-c:a", "ac3", "-b:a", "192k", str(movie_mkv)])
+        _run([self.ffmpeg, "-y", "-i", str(w_e), "-c:a", "ac3", "-b:a", "192k", str(dub_ac3)])
+
+        im = identify_media(self.mkvmerge, movie_mkv)
+        ie = identify_media(self.mkvmerge, dub_ac3)
+        out_ac3 = build_audio_output_path(dub_ac3, ie.tracks[0], "_aligned")
+        self.assertEqual(out_ac3.suffix, ".ac3")
+        cmd = build_audio_export_command(
+            self.ffmpeg, dub_ac3, ie.tracks[0], 1.2, 25 / 24, out_ac3, bitrate_kbps=192
+        )
+        run_ffmpeg_export(cmd)
+        self.assertTrue(out_ac3.exists() and out_ac3.stat().st_size > 0)
+        ie_out = identify_media(self.mkvmerge, out_ac3)
+        self.assertIn("AC-3", ie_out.tracks[0].codec.upper())
+        # 重新拿輸出後的 dub_aligned.ac3 與 movie.mkv 比對，應為 0 秒偏移、1/1 同速
+        recheck = align_files(
+            movie_mkv, im.tracks[0], out_ac3, ie_out.tracks[0],
+            ffmpeg=self.ffmpeg, movie_duration=im.duration_s, external_duration=ie_out.duration_s,
+        )
+        self.assertTrue(recheck.accepted, msg=repr(recheck))
+        self.assertLess(abs(recheck.offset), 0.045, msg=repr(recheck))
+        self.assertLess(abs(recheck.ratio - 1.0), 0.002, msg=repr(recheck))
+
+        # 測試 2：負偏移 -0.8s 裁切也能正確輸出成原格式 .ac3
+        out_trim = build_audio_output_path(dub_ac3, ie.tracks[0], "_trimmed")
+        cmd_trim = build_audio_export_command(
+            self.ffmpeg, dub_ac3, ie.tracks[0], -0.8, 1.0, out_trim, bitrate_kbps=192
+        )
+        run_ffmpeg_export(cmd_trim)
+        self.assertTrue(out_trim.exists() and out_trim.stat().st_size > 0)
 
 
 class TrackLabelTests(unittest.TestCase):

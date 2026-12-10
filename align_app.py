@@ -63,6 +63,8 @@ from align_logic import (
     apply_preset_rule,
     assign_dropped_files,
     band_score_text,
+    build_audio_export_command,
+    build_audio_output_path,
     build_mux_command,
     build_output_path,
     channel_label,
@@ -77,10 +79,13 @@ from align_logic import (
     language_key,
     offset_text,
     parse_progress,
+    probe_audio_bitrate_kbps,
+    probe_media_duration,
     probe_tool,
     quote_command,
     ratio_text,
     render_aligned_external,
+    run_ffmpeg_export,
     run_mkvmerge,
     segment_summary_text,
     track_detail,
@@ -447,6 +452,69 @@ def _remove(path: Path) -> None:
         path.unlink()
     except OSError:
         return
+
+
+class AudioExportWorker(QThread):
+    progress = Signal(int)
+    log = Signal(str)
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        ffmpeg: str,
+        external: Path,
+        track: AudioTrack,
+        offset: float,
+        ratio: float,
+        output: Path,
+        duration_s: float | None = None,
+    ):
+        super().__init__()
+        self.ffmpeg = ffmpeg
+        self.external = external
+        self.track = track
+        self.offset = offset
+        self.ratio = ratio
+        self.output = output
+        self.duration_s = duration_s
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            bitrate = probe_audio_bitrate_kbps(self.ffmpeg, self.external, self.track.ffmpeg_index)
+            total_dur = self.duration_s
+            if not (total_dur and total_dur > 0):
+                total_dur = probe_media_duration(self.ffmpeg, self.external)
+            if total_dur and total_dur > 0:
+                total_dur = max(1.0, total_dur * self.ratio + self.offset)
+            args = build_audio_export_command(
+                self.ffmpeg,
+                self.external,
+                self.track,
+                self.offset,
+                self.ratio,
+                self.output,
+                bitrate_kbps=bitrate,
+            )
+            self.log.emit(quote_command(args))
+            run_ffmpeg_export(args, total_duration=total_dur, on_progress=self.progress.emit, cancel=self.cancel_event)
+        except Cancelled:
+            _remove(self.output)
+            self.failed.emit("已停止")
+            return
+        except Exception as exc:
+            _remove(self.output)
+            self.failed.emit(str(exc))
+            return
+        if not self.output.exists() or self.output.stat().st_size <= 0:
+            _remove(self.output)
+            self.failed.emit("ffmpeg 沒有寫出音軌檔案")
+            return
+        self.succeeded.emit(str(self.output))
 
 
 class SettingsDialog(QDialog):
@@ -978,6 +1046,7 @@ class MainWindow(QMainWindow):
         self.workers: list[QThread] = []
         self.align_worker: AlignWorker | None = None
         self.mux_worker: MuxWorker | None = None
+        self.export_worker: AudioExportWorker | None = None
         self.result: AlignResult | None = None
         self._auto_result: AlignResult | None = None
         self._syncing_manual: bool = False
@@ -1252,6 +1321,12 @@ class MainWindow(QMainWindow):
         self.reveal_output_btn.setEnabled(False)
         self.reveal_output_btn.clicked.connect(self._reveal_last_output)
         save_bar.addWidget(self.reveal_output_btn)
+        self.save_audio_button = QPushButton("另存對齊後原音軌")
+        self.save_audio_button.setToolTip(
+            "將外部音軌按對齊後的偏移與速度比重新存成原本的音軌格式（如 .ac3 / .aac / .m4a / .flac / .wav / .mp3），不修改原檔"
+        )
+        self.save_audio_button.clicked.connect(self.save_aligned_audio)
+        save_bar.addWidget(self.save_audio_button)
         self.save_button = QPushButton("重新組合並另存 MKV")
         _role(self.save_button, "primary")
         self.save_button.clicked.connect(self.save_aligned)
@@ -2120,6 +2195,9 @@ class MainWindow(QMainWindow):
         if self.mux_worker is not None and self.mux_worker.isRunning():
             self.mux_worker.cancel()
             self.status_label.setText("正在停止…")
+        if self.export_worker is not None and self.export_worker.isRunning():
+            self.export_worker.cancel()
+            self.status_label.setText("正在停止…")
 
     def _on_status(self, percent: int, message: str, log_it: bool) -> None:
         self.progress.setValue(percent)
@@ -2460,6 +2538,78 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
         worker.start()
 
+    def _can_save_audio(self) -> bool:
+        if self._running():
+            return False
+        if self.paths.get("external") is None or self._selected("external") is None:
+            return False
+        if self.result is None or not self.result.accepted:
+            return False
+        try:
+            validate_suffix(self.suffix_edit.text())
+        except AlignError:
+            return False
+        return True
+
+    def save_aligned_audio(self) -> None:
+        if not self._can_save_audio():
+            return
+        if not probe_tool(self.ffmpeg):
+            QMessageBox.warning(
+                self,
+                "找不到 ffmpeg",
+                f"找不到可用的 ffmpeg：{self.ffmpeg}\n請點右上角「設定（執行檔路徑）」指定 ffmpeg.exe。",
+            )
+            return
+        external = self.paths.get("external")
+        ext_track = self._selected("external")
+        ext_info = self.infos.get("external")
+        result = self.result
+        assert external is not None and ext_track is not None and result is not None
+        try:
+            suffix = validate_suffix(self.suffix_edit.text())
+            output = build_audio_output_path(external, ext_track, suffix)
+        except AlignError as exc:
+            QMessageBox.warning(self, "另存對齊後原音軌", str(exc))
+            return
+
+        msg = (
+            f"將外部音軌按 MKV 對齊後的時間重新輸出成原音軌格式（{output.suffix}）：\n"
+            f"{output}\n\n"
+            f"• 時間偏移：{offset_text(result.offset)}\n"
+            f"• 速度比：{ratio_text(result.ratio, result.ratio_num, result.ratio_den)}\n"
+            f"原始檔案不會被修改，確定要開始輸出嗎？"
+        )
+        answer = QMessageBox.question(
+            self,
+            "另存對齊後原音軌",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self.settings.setValue("suffix", suffix)
+        self.progress.setValue(0)
+        self.status_label.setText(f"正在輸出對齊後音軌 {output.name}…")
+        worker = AudioExportWorker(
+            self.ffmpeg,
+            external,
+            ext_track,
+            result.offset,
+            result.ratio,
+            output,
+            duration_s=None if ext_info is None else ext_info.duration_s,
+        )
+        worker.progress.connect(self.progress.setValue)
+        worker.log.connect(self._append)
+        worker.succeeded.connect(self._on_muxed)
+        worker.failed.connect(self._on_align_failed)
+        self.export_worker = worker
+        self._keep(worker)
+        self._refresh_buttons()
+        worker.start()
+
     def _on_muxed(self, path: str) -> None:
         self.last_output = Path(path)
         self.progress.setValue(100)
@@ -2478,7 +2628,8 @@ class MainWindow(QMainWindow):
     def _running(self) -> bool:
         align_busy = self.align_worker is not None and self.align_worker.isRunning()
         mux_busy = self.mux_worker is not None and self.mux_worker.isRunning()
-        return align_busy or mux_busy
+        export_busy = self.export_worker is not None and self.export_worker.isRunning()
+        return align_busy or mux_busy or export_busy
 
     def _refresh_buttons(self) -> None:
         if not hasattr(self, "start_button"):
@@ -2518,6 +2669,7 @@ class MainWindow(QMainWindow):
             self.save_button.setText("加入外部音軌並另存 MKV")
         else:
             self.save_button.setText("重新組合並另存 MKV")
+        self.save_audio_button.setEnabled(self._can_save_audio())
         self.save_button.setEnabled(self._can_save())
 
     def _append(self, text: str) -> None:
@@ -2542,6 +2694,8 @@ class MainWindow(QMainWindow):
             self.align_worker.cancel()
         if self.mux_worker is not None:
             self.mux_worker.cancel()
+        if self.export_worker is not None:
+            self.export_worker.cancel()
         for worker in list(self.workers):
             worker.wait(1500)
         event.accept()

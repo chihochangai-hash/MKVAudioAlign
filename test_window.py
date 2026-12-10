@@ -106,8 +106,10 @@ class WindowTests(unittest.TestCase):
         self.assertIn("--sync 0:1250,25/24", self.window.sync_edit.text())
         self.assertIn("口白帶", self.window.band_value.text())
         self.assertTrue(self.window.save_button.isEnabled())
+        self.assertTrue(self.window.save_audio_button.isEnabled())
         self.window.show_result(_result(False))
         self.assertFalse(self.window.save_button.isEnabled())
+        self.assertFalse(self.window.save_audio_button.isEnabled())
         self.assertIn("沒有把握", self.window.warning_label.text())
 
     def test_piecewise_result_shows_each_span(self) -> None:
