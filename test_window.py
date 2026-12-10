@@ -10,7 +10,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit
 
 from align_logic import (
     AlignResult,
@@ -348,6 +348,324 @@ class WindowTests(unittest.TestCase):
         self.assertIn("--sync 0:1250,25/24", self.window.sync_edit.text())
         self.assertNotIn("手動微調", self.window.offset_value.text())
         self.assertFalse(self.window.reset_manual_btn.isEnabled())
+
+    def test_multi_external_sources_same_mkv_realign_and_subtitle_sync(self) -> None:
+        movie = self.root / "Movie.mkv"
+        other_mkv = self.root / "Other.mkv"
+        dub_ac3 = self.root / "dub.ac3"
+        ext_srt = self.root / "zh.srt"
+        for p in (movie, other_mkv, dub_ac3, ext_srt):
+            p.write_bytes(b"")
+
+        movie_info = MediaInfo(
+            movie,
+            [_track(0, "jpn", "Japanese"), _track(1, "chi", "Old Dub")],
+            120.0,
+            subtitles=[SubtitleTrack(2, "SubRip/SRT", "chi", "Orig Sub", True)],
+        )
+        other_info = MediaInfo(
+            other_mkv,
+            [_track(0, "yue", "Cantonese")],
+            120.0,
+            subtitles=[SubtitleTrack(1, "SubRip/SRT", "chi", "Other Sub", False)],
+        )
+        dub_info = MediaInfo(dub_ac3, [_track(0, "chi", "Mandarin")], 120.0)
+
+        self.window.apply_media("movie", movie_info)
+        src1 = self.window.add_external_media(dub_info)
+        src2 = self.window.add_external_media(other_info)
+        src3 = self.window.add_current_movie_as_source()
+        assert src3 is not None
+
+        self.assertEqual(len(self.window.external_sources), 3)
+        self.assertEqual(self.window.external_list.count(), 3)
+        # 原 MKV 內軌自動避開參考音軌 #0，選到 #1
+        self.assertEqual(src3.selected_track().track_id, 1)  # type: ignore[union-attr]
+        self.assertTrue(self.window.start_button.isEnabled())
+        # Other.mkv 內含的字幕應自動掛載並跟隨 src2
+        self.assertEqual(len(self.window.external_subtitles), 1)
+        self.assertEqual(self.window.external_subtitles[0].source_uid, src2.uid)
+
+        # 再加入獨立外部字幕 zh.srt，預設跟隨目前選中的 src3，我們改為跟隨 src1
+        esub = self.window.add_external_subtitle(
+            ext_srt, SubtitleTrack(0, "SubRip/SRT", "chi", "ZH SRT", False), source_uid=src1.uid
+        )
+        self.assertEqual(len(self.window.external_subtitles), 2)
+
+        # 尚未全部對齊時不能另存
+        self.assertFalse(self.window._can_save())
+
+        # 分別設定 src1 與 src2 的對齊結果，並取消勾選未對齊的 src3
+        self.window.external_list.setCurrentRow(0)
+        res1 = _result(True)
+        self.window.show_result(res1)
+        self.window.external_list.setCurrentRow(1)
+        res2 = _result(True)
+        res2.offset = -0.5
+        res2.delay_ms = -500
+        res2.ratio = 1.0
+        res2.ratio_num = 1
+        res2.ratio_den = 1
+        res2.sync = "0:-500"
+        self.window.show_result(res2)
+
+        # 切換回 src1 應還原 src1 的 +1.250 秒顯示
+        self.window.external_list.setCurrentRow(0)
+        self.assertIn("+1.250", self.window.offset_value.text())
+        self.window.external_list.setCurrentRow(1)
+        self.assertIn("-0.500", self.window.offset_value.text())
+
+        # 取消保留 src3 後，src1、src2 與跟隨它們的兩條字幕皆已對齊，應可另存
+        src3.keep = False
+        self.window._refresh_buttons()
+        self.assertTrue(self.window._can_save())
+
+        # 驗證 MuxDialog 多音軌 + 多字幕同步顯示與回傳結果
+        dialog = MuxDialog(
+            self.root / "Movie_aligned.mkv",
+            movie_info,
+            None,
+            self.window,
+            movie_edits=self.window.movie_track_edits,
+            external_sources=[src1, src2],
+            external_subtitles=[
+                (self.window.external_subtitles[0], "套用 Other.mkv (-500ms, 1/1)"),
+                (esub, "套用 dub.ac3 (+1250ms, 25/24)"),
+            ],
+            movie_sub_sync_labels={2: "套用 dub.ac3 (+1250ms, 25/24)"},
+        )
+        self.assertEqual(len(dialog.external_results()), 2)
+        self.assertEqual(len(dialog.subtitle_results()), 2)
+        dialog.deleteLater()
+
+    def test_same_file_checkbox_and_apply_card_sync_in_track_table(self) -> None:
+        from PySide6.QtCore import Qt
+
+        movie = self.root / "Movie.mkv"
+        dub2 = self.root / "dub2.ac3"
+        movie.write_bytes(b"")
+        dub2.write_bytes(b"")
+        movie_info = MediaInfo(
+            movie,
+            [_track(0, "jpn", "JP"), _track(1, "chi", "TW"), _track(2, "yue", "HK")],
+            120.0,
+            subtitles=[SubtitleTrack(3, "SubRip/SRT", "chi", "ZH Sub", True)],
+        )
+        self.window.apply_media("movie", movie_info)
+        self.assertTrue(self.window.same_file_realign_check.isEnabled())
+        self.assertFalse(self.window.same_file_realign_check.isChecked())
+        self.assertEqual(self.window.track_table.rowCount(), 4)
+
+        # 勾選「同檔內音軌重新對齊」：自動列出非參考內軌 #1 與 #2 供勾選，且下方軌道表不新增重複音軌（仍為 4 列）
+        self.window.same_file_realign_check.setChecked(True)
+        self.assertEqual(len(self.window.external_sources), 2)
+        src1, src2_in = self.window.external_sources
+        self.assertTrue(src1.in_place and src2_in.in_place)
+        self.assertEqual(src1.selected_track().track_id, 1)  # type: ignore[union-attr]
+        self.assertEqual(src2_in.selected_track().track_id, 2)  # type: ignore[union-attr]
+        self.assertEqual(self.window.track_table.rowCount(), 4)
+        self.assertEqual(self.window.movie_track_sync_source.get(1), src1.uid)
+        self.assertEqual(self.window.movie_track_sync_source.get(2), src2_in.uid)
+        self.assertTrue(self.window.start_button.isEnabled())
+
+        # 在右側清單取消勾選同檔內軌 #2：解除原軌 #2 綁定，只對齊 #1 即可另存
+        self.window.external_list.item(1).setCheckState(Qt.CheckState.Unchecked)
+        self.assertFalse(src2_in.realign_selected)
+        self.assertIsNone(self.window.movie_track_sync_source.get(2))
+
+        # 對齊來源 #1（同檔 #1）完成後即可直接另存，且原軌 #1 後方直接帶上新參數
+        self.window.external_list.setCurrentRow(0)
+        self.window.show_result(_result(True))
+        self.assertTrue(self.window._can_save())
+        row_movie_a1_combo = self.window.track_table.cellWidget(1, 6)
+        assert isinstance(row_movie_a1_combo, QComboBox)
+        self.assertIn("來源 #1", row_movie_a1_combo.currentText())
+        self.assertIn("+1250ms", row_movie_a1_combo.currentText())
+
+        # 原軌 #2 也可直接從後方選單套用「來源 #1」的對齊數據
+        row_movie_a2_combo = self.window.track_table.cellWidget(2, 6)
+        assert isinstance(row_movie_a2_combo, QComboBox)
+        idx_a2 = next(
+            i for i in range(row_movie_a2_combo.count()) if row_movie_a2_combo.itemData(i) == src1.uid
+        )
+        row_movie_a2_combo.setCurrentIndex(idx_a2)
+        self.assertEqual(self.window.movie_track_sync_source.get(2), src1.uid)
+
+        # 再加入外部檔案 dub2.ac3（來源 #3，未自行對齊），讓它借用來源 #1 的對齊數據
+        ext_src = self.window.add_external_media(MediaInfo(dub2, [_track(0, "chi", "Dub2")], 120.0))
+        self.assertEqual(self.window.track_table.rowCount(), 5)  # 4 原軌 + 1 外部音軌（不含同檔重對齊列）
+        self.assertFalse(self.window._can_save())
+        row_ext = self.window._table_ext_rows[ext_src.uid]
+        row_ext_combo = self.window.track_table.cellWidget(row_ext, 6)
+        assert isinstance(row_ext_combo, QComboBox)
+        idx_ext = next(
+            i for i in range(row_ext_combo.count()) if row_ext_combo.itemData(i) == src1.uid
+        )
+        row_ext_combo.setCurrentIndex(idx_ext)
+        self.assertEqual(ext_src.sync_source_uid, src1.uid)
+        resolved = self.window._resolve_external_audio_sync(ext_src)
+        assert resolved is not None
+        self.assertAlmostEqual(resolved[0], 1.25, places=4)
+        self.assertTrue(self.window._can_save())
+
+        # 取消勾選「同檔內音軌重新對齊」應移除所有同檔來源並清除指向它們的綁定，只保留外部 dub2.ac3
+        self.window.same_file_realign_check.setChecked(False)
+        self.assertEqual(len(self.window.external_sources), 1)
+        self.assertEqual(self.window.external_sources[0].uid, ext_src.uid)
+        self.assertIsNone(self.window.movie_track_sync_source.get(1))
+        self.assertIsNone(self.window.movie_track_sync_source.get(2))
+        self.assertIsNone(ext_src.sync_source_uid)
+
+
+    def _three_track_window(self):
+        movie = self.root / "Movie.mkv"
+        movie.write_bytes(b"")
+        movie_info = MediaInfo(
+            movie,
+            [_track(0, "jpn", "JP"), _track(1, "chi", "TW"), _track(2, "yue", "HK")],
+            120.0,
+            subtitles=[SubtitleTrack(3, "SubRip/SRT", "chi", "ZH Sub", True)],
+        )
+        self.window.apply_media("movie", movie_info)
+        self.window.same_file_realign_check.setChecked(True)
+        return movie_info
+
+    def test_same_file_checks_survive_reference_change(self) -> None:
+        from PySide6.QtCore import Qt
+
+        self._three_track_window()
+        w = self.window
+        self.assertEqual([s.selected_track().track_id for s in w.external_sources], [1, 2])  # type: ignore[union-attr]
+        w.external_list.item(1).setCheckState(Qt.CheckState.Unchecked)  # 取消勾選 #2
+        # 把左側參考音軌改成 #1：清單改列 #0、#2，#2 仍是未勾選，#0 預設勾選，舊結果清除
+        w.external_sources[0].result = _result(True)
+        w.movie_combo.setCurrentIndex(1)
+        self.assertEqual([s.selected_track().track_id for s in w.external_sources], [0, 2])  # type: ignore[union-attr]
+        self.assertEqual([s.realign_selected for s in w.external_sources], [True, False])
+        self.assertTrue(all(s.result is None for s in w.external_sources))
+        self.assertEqual(w.movie_track_sync_source.get(0), w.external_sources[0].uid)
+        self.assertIsNone(w.movie_track_sync_source.get(2))
+        self.assertIn("參考音軌（左）", w.reference_label.text())
+        self.assertIn("#1", w.reference_label.text())
+        # 改回 #0：#1 勾選、#2 仍未勾選
+        w.movie_combo.setCurrentIndex(0)
+        self.assertEqual([s.realign_selected for s in w.external_sources], [True, False])
+        self.assertEqual([s.selected_track().track_id for s in w.external_sources], [1, 2])  # type: ignore[union-attr]
+
+    def test_same_file_realign_overwrites_alignment_data(self) -> None:
+        self._three_track_window()
+        w = self.window
+        src1, src2 = w.external_sources
+        # 先前曾手動讓原軌 #1 套用「來源 #2」的數據
+        res_old = _result(True)
+        res_old.offset, res_old.delay_ms, res_old.sync = -0.5, -500, "2:-500,25/24"
+        src2.result = res_old
+        w.movie_track_sync_source[1] = src2.uid
+        src1.sync_source_uid = src2.uid
+        # 重新對齊 #1 完成：原軌 #1 改回使用自己的新數據
+        res_new = _result(True)
+        w._aligning_ext_uid = src1.uid
+        w._on_aligned(res_new)
+        self.assertEqual(w.movie_track_sync_source.get(1), src1.uid)
+        self.assertIsNone(src1.sync_source_uid)
+        resolved = w._resolve_subtitle_sync(w.movie_track_sync_source.get(1))
+        assert resolved is not None
+        self.assertAlmostEqual(resolved[0], 1.25, places=4)
+        combo = w.track_table.cellWidget(1, 6)
+        assert isinstance(combo, QComboBox)
+        self.assertIn("+1250ms", combo.currentText())
+        # 第二次重新對齊 → 同一條音軌的數據被新結果覆蓋
+        res_again = _result(True)
+        res_again.offset, res_again.delay_ms, res_again.sync = 0.4, 400, "1:400,25/24"
+        w._aligning_ext_uid = src1.uid
+        w._on_aligned(res_again)
+        combo = w.track_table.cellWidget(1, 6)
+        assert isinstance(combo, QComboBox)
+        self.assertIn("+400ms", combo.currentText())
+        self.assertNotIn("+1250ms", combo.currentText())
+
+    def test_single_align_button_runs_checked_same_file_tracks(self) -> None:
+        from PySide6.QtCore import Qt
+
+        self._three_track_window()
+        w = self.window
+        self.assertFalse(hasattr(w, "align_all_button"))
+        started: list[int] = []
+        w._start_align_source = lambda src: started.append(src.uid)  # type: ignore[method-assign]
+        self.assertEqual(w.start_button.text(), "對齊（2）")
+        self.assertTrue(w.start_button.isEnabled())
+        w.external_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(w.start_button.text(), "對齊（1）")
+        w.start_align_all()
+        self.assertEqual(started, [w.external_sources[1].uid])
+        self.assertEqual(w._align_queue, [])
+        # 全不選：按鈕停用，直接呼叫也不會開始
+        started.clear()
+        w._set_all_in_place(False)
+        self.assertFalse(w.start_button.isEnabled())
+        self.assertEqual(w.start_button.text(), "對齊")
+        w.start_align_all()
+        self.assertEqual(started, [])
+        self.assertIn("勾選", w.status_label.text())
+        # 全選後兩條依序排隊，並寫下參考音軌說明
+        w._set_all_in_place(True)
+        w.start_align_all()
+        self.assertEqual(started, [w.external_sources[0].uid])
+        self.assertEqual(w._align_queue, [w.external_sources[1].uid])
+        self.assertIn("同檔內音軌對齊：以", w.log.toPlainText())
+        self.assertTrue(w._in_place_run)
+
+    def test_single_align_button_includes_external_and_checked_same_file_tracks(self) -> None:
+        from PySide6.QtCore import Qt
+
+        self._three_track_window()
+        w = self.window
+        started: list[int] = []
+        w._start_align_source = lambda src: started.append(src.uid)  # type: ignore[method-assign]
+        dub = self.root / "dub.ac3"
+        dub.write_bytes(b"")
+        ext = w.add_external_media(MediaInfo(dub, [_track(0, "chi", "Dub")], 120.0))
+        # 2 條同檔內音軌 + 1 條外部
+        self.assertEqual(w.start_button.text(), "對齊（3）")
+        # 取消勾選同檔內軌 #1：只剩同檔 #2 + 外部
+        w.external_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(w.start_button.text(), "對齊（2）")
+        w.start_align_all()
+        self.assertEqual(started, [w.external_sources[1].uid])
+        self.assertEqual(w._align_queue, [ext.uid])
+
+    def test_loading_another_movie_drops_stale_same_file_sources(self) -> None:
+        self._three_track_window()
+        w = self.window
+        self.assertEqual(len(w.external_sources), 2)
+        other = self.root / "Other.mkv"
+        other.write_bytes(b"")
+        w.apply_media("movie", MediaInfo(other, [_track(0, "jpn", "A"), _track(1, "chi", "B")], 60.0))
+        self.assertEqual(w.external_sources, [])
+        self.assertFalse(w.same_file_realign_check.isChecked())
+        self.assertEqual(w.movie_track_sync_source, {})
+
+    def test_in_place_summary_lists_each_track(self) -> None:
+        self._three_track_window()
+        w = self.window
+        src1, src2 = w.external_sources
+        src1.result = _result(True)
+        bad = _result(False)
+        src2.result = bad
+        w._in_place_run = True
+        w._report_in_place_summary()
+        log = w.log.toPlainText()
+        self.assertIn("#1：延遲 +1250 ms", log)
+        self.assertIn("#2：沒有穩定重合", log)
+        self.assertIn("1 條成功", w.status_label.text())
+        self.assertIn("1 條未通過", w.status_label.text())
+        self.assertFalse(w._in_place_run)
+
+    def test_right_panel_widgets_exist_and_do_not_force_width(self) -> None:
+        w = self.window
+        self.assertTrue(w.external_card.minimumSizeHint().width() < 520)
+        self.assertTrue(w.movie_card.minimumSizeHint().width() < 420)
+        self.assertEqual(w.reference_label.text(), "參考音軌（左）：尚未載入 MKV")
 
 
 if __name__ == "__main__":

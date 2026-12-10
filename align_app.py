@@ -15,9 +15,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -56,6 +58,10 @@ from align_logic import (
     AudioTrack,
     Cancelled,
     MediaInfo,
+    MuxExternalInput,
+    MuxSubtitleInput,
+    SUBTITLE_EXT,
+    SubtitleTrack,
     TrackInfo,
     align_files,
     apply_language_rule,
@@ -69,6 +75,7 @@ from align_logic import (
     build_output_path,
     channel_label,
     checkpoint_summary_text,
+    collect_external_paths,
     context_menu_command,
     find_ffmpeg,
     find_mkvmerge,
@@ -96,6 +103,7 @@ from align_logic import (
     validate_suffix,
 )
 
+APP_VERSION = "1.1"
 CONTEXT_KEY = r"Software\Classes\SystemFileAssociations\.mkv\shell\MKVAudioAlign"
 _EXTERNAL_LANG_CHOICES: tuple[tuple[str, str], ...] = (
     ("", "保留原語系"),
@@ -198,6 +206,23 @@ def build_style(dark: bool) -> str:
     QLabel#title {{ font-size: 20px; font-weight: 700; }}
     QLabel#subtitle, QLabel#hint, QLabel#path {{ color: {muted}; }}
     QLabel#warning {{ color: #FF9500; }}
+    QFrame#subcard {{
+        background: {alt};
+        border: 1px solid {line};
+        border-radius: 10px;
+    }}
+    QListWidget::item {{ padding: 3px 4px; }}
+    QCheckBox::indicator {{
+        width: 16px;
+        height: 16px;
+        border: 1px solid {muted};
+        border-radius: 4px;
+        background: {field};
+    }}
+    QCheckBox::indicator:checked {{
+        background: {accent};
+        border: 1px solid {accent};
+    }}
     QLabel#ok {{ color: #34C759; }}
     QLabel#section {{ font-weight: 700; }}
     QFrame#card {{
@@ -328,6 +353,40 @@ def _remove_context_menu() -> None:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
         except OSError:
             pass
+
+
+class ElidedLabel(QLabel):
+    """單行標籤：放不下時用「…」省略中間，不會把整張卡片撐寬；完整文字用 text() 取得。"""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        super().__init__(parent)
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt 命名
+        self._full = text or ""
+        self._apply()
+
+    def text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(24, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(160, super().sizeHint().height())
+
+    def _apply(self) -> None:
+        width = max(12, self.width() - 2)
+        shown = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, width)
+        QLabel.setText(self, shown)
+        if shown != self._full and not self.toolTip():
+            self.setToolTip(self._full)
 
 
 class DropFilter(QObject):
@@ -821,6 +880,71 @@ class LanguageRuleDialog(QDialog):
         self.accept()
 
 
+@dataclass
+class ExternalSource:
+    """右側待對齊／待合併的單一音軌來源（可是獨立音訊檔、其他 MKV 或目標 MKV 本身）。"""
+
+    uid: int
+    path: Path
+    info: MediaInfo | None = None
+    track_index: int = 0
+    keep: bool = True
+    name_override: str | None = None
+    lang_override: str = ""
+    result: AlignResult | None = None
+    auto_result: AlignResult | None = None
+    note: str = ""
+    token: int = 0
+    sync_source_uid: int | None = None  # None=使用自身對齊結果；-1=維持原時間；>0=套用指定來源卡片的對齊數據
+    in_place: bool = False  # True=同檔內音軌原地重對齊（不於下方軌道表新增重複列，直接帶入原軌參數）
+    realign_selected: bool = True  # in_place 模式下是否勾選要重新對齊此內軌
+
+    def selected_track(self) -> AudioTrack | None:
+        if self.info is None or not self.info.tracks:
+            return None
+        idx = max(0, min(self.track_index, len(self.info.tracks) - 1))
+        return self.info.tracks[idx]
+
+    def effective_name(self) -> str:
+        track = self.selected_track()
+        if self.name_override is not None:
+            return self.name_override
+        return track.name if track is not None else ""
+
+    def changed_name(self) -> str | None:
+        track = self.selected_track()
+        if track is None or self.name_override is None:
+            return None
+        new_name = self.name_override.strip()
+        if new_name != (track.name or "").strip():
+            return new_name
+        return None
+
+
+@dataclass
+class ExternalSubtitle:
+    """額外加入的字幕軌（來自獨立字幕檔或其他 MKV），可選擇套用任一對齊音軌的 offset 與 ratio。"""
+
+    uid: int
+    path: Path
+    track: SubtitleTrack
+    source_uid: int | None = None
+    keep: bool = True
+    name_override: str | None = None
+    lang_override: str = ""
+
+    def effective_name(self) -> str:
+        return self.track.name if self.name_override is None else self.name_override
+
+    def changed_name(self) -> str | None:
+        if self.name_override is None:
+            return None
+        new_name = self.name_override.strip()
+        if new_name != (self.track.name or "").strip():
+            return new_name
+        return None
+
+
 class MuxDialog(QDialog):
     """在寫入新 MKV 前確認輸出路徑，並可一併設定原 MKV 音軌、新增外部音軌與字幕的名稱。"""
 
@@ -835,17 +959,24 @@ class MuxDialog(QDialog):
         external_name: str | None = None,
         external_language: str = "",
         sync_text: str = "",
+        external_sources: list[ExternalSource] | None = None,
+        external_subtitles: list[tuple[ExternalSubtitle, str]] | None = None,
+        movie_sub_sync_labels: dict[int, str] | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("重新組合 MKV — 確認並設定音軌／字幕名稱")
-        self.resize(680, 520)
+        self.resize(700, 540)
         self._movie_edits: list[tuple[int, str, QLineEdit]] = []
         self._external_original = external_track.name if external_track is not None else ""
         self._external_edit: QLineEdit | None = None
         self._external_lang_combo: QComboBox | None = None
+        self._external_rows: list[tuple[int, str, QLineEdit, QComboBox]] = []
+        self._external_sub_rows: list[tuple[int, str, QLineEdit, QComboBox]] = []
 
         kept_ids = {t.id for t in movie_info.all_tracks if t.keep} if movie_info.all_tracks else None
         removed_count = sum(1 for t in movie_info.all_tracks if not t.keep)
+        multi_sources = [s for s in (external_sources or []) if s.selected_track() is not None]
+        has_external_audio = bool(multi_sources) or (external_track is not None)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 14)
@@ -853,7 +984,7 @@ class MuxDialog(QDialog):
 
         intro_lines = [
             f"將輸出至新檔（原始檔不會被修改）：\n{output}",
-            "可在下方確認或修改各音軌（含對齊後新增的外部音軌）與字幕名稱；留空可清除原名稱。",
+            "可在下方確認或修改各音軌（含對齊後新增的音軌）與字幕名稱；留空可清除原名稱。",
         ]
         if removed_count:
             intro_lines.append(f"• 已取消勾選的 {removed_count} 條原軌道將會移除（不顯示於下方）。")
@@ -867,7 +998,7 @@ class MuxDialog(QDialog):
             kept_video = any(t.type == "video" and t.keep for t in movie_info.all_tracks)
             if has_video and not kept_video:
                 warnings.append("⚠ 影片軌已被取消勾選，輸出檔將沒有畫面！")
-            kept_audio = any(t.type == "audio" and t.keep for t in movie_info.all_tracks) or (external_track is not None)
+            kept_audio = any(t.type == "audio" and t.keep for t in movie_info.all_tracks) or has_external_audio
             if not kept_audio:
                 warnings.append("⚠ 所有音軌都已被取消勾選，輸出檔將沒有聲音！")
         if warnings:
@@ -889,7 +1020,7 @@ class MuxDialog(QDialog):
         audio_layout = QVBoxLayout(audio_card)
         audio_layout.setContentsMargins(14, 12, 14, 12)
         audio_layout.setSpacing(8)
-        audio_heading = QLabel("音軌名稱（原 MKV 保留音軌 & 新增外部音軌）")
+        audio_heading = QLabel("音軌名稱（原 MKV 保留音軌 & 新增對齊音軌）")
         audio_heading.setObjectName("section")
         audio_layout.addWidget(audio_heading)
 
@@ -902,10 +1033,47 @@ class MuxDialog(QDialog):
             if kept_ids is not None and track.track_id not in kept_ids:
                 continue
             initial = movie_edits.get(track.track_id, track.name) if movie_edits is not None else track.name
-            edit = self._add_track_row(audio_grid, row, f"原 MKV · {track.label()}", initial)
+            a_lbl = f"原 MKV · {track.label()}"
+            if movie_sub_sync_labels and track.track_id in movie_sub_sync_labels:
+                a_lbl += f"（{movie_sub_sync_labels[track.track_id]}）"
+            edit = self._add_track_row(audio_grid, row, a_lbl, initial)
             self._movie_edits.append((track.track_id, track.name, edit))
             row += 1
-        if external_track is not None:
+        if multi_sources:
+            for idx_src, src in enumerate(multi_sources):
+                src_track = src.selected_track()
+                assert src_track is not None
+                ext_label = f"★ 新增音軌 {idx_src + 1} · {src.path.name} · {src_track.label()}"
+                if src.result is not None:
+                    if src.result.piecewise and len(src.result.segments) >= 2 and not src.result.manual_adjusted:
+                        ext_label += f"（分段 {len(src.result.segments)} 段）"
+                    else:
+                        ext_label += f"（--sync {src.result.sync}）"
+                lbl = QLabel(ext_label)
+                lbl.setWordWrap(True)
+                ext_edit = QLineEdit(src.effective_name())
+                ext_edit.setPlaceholderText("輸入合併後的音軌名稱（例如：國語配音）")
+                lang_combo = QComboBox()
+                for code, display in _EXTERNAL_LANG_CHOICES:
+                    lang_combo.addItem(display, code)
+                lidx = next(
+                    (i for i, (code, _) in enumerate(_EXTERNAL_LANG_CHOICES) if code == src.lang_override),
+                    0,
+                )
+                lang_combo.setCurrentIndex(lidx)
+                ext_box = QHBoxLayout()
+                ext_box.setSpacing(6)
+                ext_box.addWidget(ext_edit, 1)
+                ext_box.addWidget(lang_combo)
+                audio_grid.addWidget(lbl, row, 0)
+                audio_grid.addLayout(ext_box, row, 1)
+                self._external_rows.append((src.uid, src_track.name, ext_edit, lang_combo))
+                if self._external_edit is None:
+                    self._external_original = src_track.name
+                    self._external_edit = ext_edit
+                    self._external_lang_combo = lang_combo
+                row += 1
+        elif external_track is not None:
             ext_label = f"★ 新增外部音軌 · {external_track.label()}"
             if sync_text:
                 ext_label += f"（{sync_text}）"
@@ -941,22 +1109,52 @@ class MuxDialog(QDialog):
         sub_layout = QVBoxLayout(sub_card)
         sub_layout.setContentsMargins(14, 12, 14, 12)
         sub_layout.setSpacing(8)
-        sub_heading = QLabel("字幕名稱（原 MKV 保留字幕）")
+        sub_heading = QLabel("字幕名稱（原 MKV 保留字幕 & 新增外部字幕）")
         sub_heading.setObjectName("section")
         sub_layout.addWidget(sub_heading)
 
         kept_subs = [
             sub for sub in movie_info.subtitles if (kept_ids is None or sub.track_id in kept_ids)
         ]
-        if kept_subs:
+        ext_subs = list(external_subtitles or [])
+        if kept_subs or ext_subs:
             sub_grid = QGridLayout()
             sub_grid.setHorizontalSpacing(10)
             sub_grid.setVerticalSpacing(8)
             sub_grid.setColumnStretch(1, 1)
-            for s_row, sub in enumerate(kept_subs):
+            s_row = 0
+            for sub in kept_subs:
                 initial = movie_edits.get(sub.track_id, sub.name) if movie_edits is not None else sub.name
-                edit = self._add_track_row(sub_grid, s_row, f"原 MKV · {sub.label()}", initial)
+                sub_lbl = f"原 MKV · {sub.label()}"
+                if movie_sub_sync_labels and sub.track_id in movie_sub_sync_labels:
+                    sub_lbl += f"（{movie_sub_sync_labels[sub.track_id]}）"
+                edit = self._add_track_row(sub_grid, s_row, sub_lbl, initial)
                 self._movie_edits.append((sub.track_id, sub.name, edit))
+                s_row += 1
+            for idx_esub, (esub, esub_sync) in enumerate(ext_subs):
+                elbl_text = f"★ 新增字幕 {idx_esub + 1} · {esub.path.name} · {esub.track.label()}"
+                if esub_sync:
+                    elbl_text += f"（{esub_sync}）"
+                elbl = QLabel(elbl_text)
+                elbl.setWordWrap(True)
+                eedit = QLineEdit(esub.effective_name())
+                eedit.setPlaceholderText("輸入合併後的字幕名稱（例如：繁體中文）")
+                elcombo = QComboBox()
+                for code, display in _EXTERNAL_LANG_CHOICES:
+                    elcombo.addItem(display, code)
+                lidx = next(
+                    (i for i, (code, _) in enumerate(_EXTERNAL_LANG_CHOICES) if code == esub.lang_override),
+                    0,
+                )
+                elcombo.setCurrentIndex(lidx)
+                ebox = QHBoxLayout()
+                ebox.setSpacing(6)
+                ebox.addWidget(eedit, 1)
+                ebox.addWidget(elcombo)
+                sub_grid.addWidget(elbl, s_row, 0)
+                sub_grid.addLayout(ebox, s_row, 1)
+                self._external_sub_rows.append((esub.uid, esub.track.name, eedit, elcombo))
+                s_row += 1
             sub_layout.addLayout(sub_grid)
         else:
             empty_msg = "此 MKV 沒有內含字幕軌" if not movie_info.subtitles else "沒有保留任何字幕軌"
@@ -1017,6 +1215,28 @@ class MuxDialog(QDialog):
             return new_name
         return None
 
+    def external_results(self) -> list[tuple[int, str, str | None, str]]:
+        """回傳每條外部音軌的 (uid, raw_text, changed_name_or_none, language_code)。"""
+        out: list[tuple[int, str, str | None, str]] = []
+        for uid, orig, edit, lang_combo in self._external_rows:
+            raw = edit.text()
+            stripped = raw.strip()
+            changed = stripped if stripped != (orig or "").strip() else None
+            lang = str(lang_combo.currentData() or "")
+            out.append((uid, raw, changed, lang))
+        return out
+
+    def subtitle_results(self) -> list[tuple[int, str, str | None, str]]:
+        """回傳每條外部字幕的 (uid, raw_text, changed_name_or_none, language_code)。"""
+        out: list[tuple[int, str, str | None, str]] = []
+        for uid, orig, edit, lang_combo in self._external_sub_rows:
+            raw = edit.text()
+            stripped = raw.strip()
+            changed = stripped if stripped != (orig or "").strip() else None
+            lang = str(lang_combo.currentData() or "")
+            out.append((uid, raw, changed, lang))
+        return out
+
 
 class MainWindow(QMainWindow):
     def __init__(
@@ -1027,9 +1247,9 @@ class MainWindow(QMainWindow):
     ):
         super().__init__()
         _no_window_app_id()
-        self.setWindowTitle("MKV 音軌對齊 & 軌道挑選")
-        self.resize(1060, 940)
-        self.setMinimumSize(880, 740)
+        self.setWindowTitle(f"MKV 音軌對齊 & 軌道挑選 v{APP_VERSION}")
+        self.resize(1120, 960)
+        self.setMinimumSize(780, 560)
         if settings_path:
             self.settings = QSettings(settings_path, QSettings.Format.IniFormat)
         else:
@@ -1054,12 +1274,28 @@ class MainWindow(QMainWindow):
 
         self._filling_tracks = False
         self._filling_table = False
+        self._syncing_ext_list = False
+        self._syncing_same_file_check = False
+        self._in_place_checked: dict[int, bool] = {}  # 同檔內音軌：記住每條音軌的勾選狀態（以軌道 ID 為鍵）
         self.movie_track_edits: dict[int, str] = {}
+        self.movie_track_sync_source: dict[int, int | None] = {}
+        self.movie_sub_sync_source = self.movie_track_sync_source  # 相容別名
+        self.external_sources: list[ExternalSource] = []
+        self.external_subtitles: list[ExternalSubtitle] = []
+        self._active_ext_uid: int | None = None
+        self._next_ext_uid: int = 1
+        self._next_sub_uid: int = 1
+        self._sub_tokens: dict[int, int] = {}
+        self._align_queue: list[int] = []
+        self._aligning_ext_uid: int | None = None
+        self._in_place_run: bool = False
         self.external_keep: bool = True
         self.external_name_override: str | None = None
         self.external_lang_override: str = ""
         self._table_external_edit: QLineEdit | None = None
         self._table_external_row: int = -1
+        self._table_ext_edits: dict[int, QLineEdit] = {}
+        self._table_ext_rows: dict[int, int] = {}
 
         self._build()
         self._install_drop()
@@ -1067,11 +1303,17 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
 
     def _build(self) -> None:
+        # 整個畫面放進捲動區：視窗不夠高時出現捲軸，而不是把各區塊擠在一起、文字疊住。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         central = QWidget()
-        self.setCentralWidget(central)
+        central.setMinimumWidth(840)
+        scroll.setWidget(central)
+        self.setCentralWidget(scroll)
         root = QVBoxLayout(central)
         root.setContentsMargins(14, 12, 14, 10)
-        root.setSpacing(8)
+        root.setSpacing(10)
 
         header = QHBoxLayout()
         titles = QVBoxLayout()
@@ -1079,8 +1321,8 @@ class MainWindow(QMainWindow):
         title = QLabel("MKV 音軌對齊 & 軌道挑選")
         title.setObjectName("title")
         subtitle = QLabel(
-            "拖進 MKV 可直接挑選保留的音軌與字幕並修改各軌名稱；也可拖進外部音軌，"
-            "用背景音樂、低頻和音效找時間偏移與速度比（口白內容可不同，對上後念白會落在同一畫面時間）。"
+            "拖進 MKV 可挑選保留的音軌與字幕並改名；也可拖進外部音軌，"
+            "用背景音樂與音效自動對齊時間（口白不同也行）。"
         )
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
@@ -1097,8 +1339,8 @@ class MainWindow(QMainWindow):
         cards = QHBoxLayout()
         cards.setSpacing(10)
         self.movie_card, self.movie_path_label, self.movie_combo, self.movie_note, _m_btns = self._card(
-            "MKV 影片檔（參考音軌 & 軌道來源）",
-            "拖入要處理的 MKV。若要對齊外部音軌，請在下方選一條參考音軌。",
+            "參考 MKV（左）",
+            "選一條參考音軌，其他音軌都以它為準。",
             "movie",
             clearable=False,
         )
@@ -1108,31 +1350,30 @@ class MainWindow(QMainWindow):
             self.external_combo,
             self.external_note,
             self.clear_external_button,
-        ) = self._card(
-            "外部音軌（選用）",
-            "要加入並自動對齊的新音軌（另一語言、配音或獨立音訊檔）。僅挑軌／改名時可留空。",
-            "external",
-            clearable=True,
-        )
-        cards.addWidget(self.movie_card, 1)
-        cards.addWidget(self.external_card, 1)
+        ) = self._build_source_card()
+        cards.addWidget(self.movie_card, 2)
+        cards.addWidget(self.external_card, 3)
         root.addLayout(cards)
 
         root.addWidget(self._build_sample_card())
 
         align_bar = QHBoxLayout()
         align_bar.setSpacing(8)
-        self.start_button = QPushButton("開始對齊外部音軌")
+        self.start_button = QPushButton("對齊")
+        self.start_button.setToolTip(
+            "依序對齊右側清單裡的全部音軌來源（外部音訊／其他 MKV），以及同檔內有勾選的音軌，\n"
+            "全部以左側選的參考音軌為準。括號內是這次會對齊的條數。"
+        )
         self.stop_button = QPushButton("停止")
         _role(self.start_button, "primary")
-        self.start_button.clicked.connect(self.start_align)
+        self.start_button.clicked.connect(self.start_align_all)
         self.stop_button.clicked.connect(self.stop_work)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setFormat("%p%")
         self.progress.setFixedWidth(180)
-        self.status_label = QLabel("拖入 MKV 即可挑選軌道與改名；若同時放入外部音軌，按「開始對齊外部音軌」。")
+        self.status_label = QLabel("拖入 MKV 即可挑選軌道與改名；右側可加入外部音軌，或勾選同檔內音軌重新對齊。")
         self.status_label.setWordWrap(True)
         align_bar.addWidget(self.start_button)
         align_bar.addWidget(self.stop_button)
@@ -1169,7 +1410,10 @@ class MainWindow(QMainWindow):
         self.checkpoint_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         result_layout.addWidget(self.checkpoint_value, 4, 1, 1, 3)
 
-        result_layout.addWidget(QLabel("手動微調"), 5, 0)
+        _manual_label = QLabel("手動微調")
+        result_layout.addWidget(_manual_label, 5, 0, Qt.AlignmentFlag.AlignTop)
+        manual_box = QVBoxLayout()
+        manual_box.setSpacing(4)
         manual_row = QHBoxLayout()
         manual_row.setSpacing(5)
         manual_row.addWidget(QLabel("延遲"))
@@ -1190,8 +1434,10 @@ class MainWindow(QMainWindow):
             manual_row.addWidget(nbtn)
             self._manual_nudge_btns.append(nbtn)
 
-        manual_row.addSpacing(6)
-        manual_row.addWidget(QLabel("速度比"))
+        manual_row.addStretch(1)
+        manual_row2 = QHBoxLayout()
+        manual_row2.setSpacing(5)
+        manual_row2.addWidget(QLabel("速度比"))
         self.manual_ratio_spin = QDoubleSpinBox()
         self.manual_ratio_spin.setDecimals(7)
         self.manual_ratio_spin.setRange(0.5000000, 2.0000000)
@@ -1200,13 +1446,14 @@ class MainWindow(QMainWindow):
         self.manual_ratio_spin.setFixedWidth(125)
         self.manual_ratio_spin.setToolTip("外部時間軸縮放比（>1 拉長變慢；<1 縮短變快）")
         self.manual_ratio_spin.valueChanged.connect(lambda *_: self._on_manual_spin_changed())
-        manual_row.addWidget(self.manual_ratio_spin)
+        manual_row2.addWidget(self.manual_ratio_spin)
 
         self.manual_ratio_preset = QComboBox()
+        self.manual_ratio_preset.setMinimumWidth(150)
         for label_text, val in _RATIO_PRESETS:
             self.manual_ratio_preset.addItem(label_text, val)
         self.manual_ratio_preset.currentIndexChanged.connect(self._on_manual_preset_picked)
-        manual_row.addWidget(self.manual_ratio_preset)
+        manual_row2.addWidget(self.manual_ratio_preset, 1)
 
         self.apply_manual_btn = QPushButton("套用手動值")
         self.apply_manual_btn.setToolTip("直接使用目前手動設定的延遲與速度比作為對齊參數")
@@ -1214,10 +1461,11 @@ class MainWindow(QMainWindow):
         self.reset_manual_btn = QPushButton("還原自動值")
         self.reset_manual_btn.setToolTip("放棄手動微調，還原回自動對齊算出的原始參數")
         self.reset_manual_btn.clicked.connect(self.reset_manual_tuning)
-        manual_row.addWidget(self.apply_manual_btn)
-        manual_row.addWidget(self.reset_manual_btn)
-        manual_row.addStretch(1)
-        result_layout.addLayout(manual_row, 5, 1, 1, 3)
+        manual_row2.addWidget(self.apply_manual_btn)
+        manual_row2.addWidget(self.reset_manual_btn)
+        manual_box.addLayout(manual_row)
+        manual_box.addLayout(manual_row2)
+        result_layout.addLayout(manual_box, 5, 1, 1, 3)
 
         sync_label = QLabel("mkvmerge --sync")
         self.sync_edit = QLineEdit()
@@ -1249,8 +1497,9 @@ class MainWindow(QMainWindow):
         tracks_top.addWidget(self.track_summary_label, 1)
         tracks_layout.addLayout(tracks_top)
 
-        filter_bar = QHBoxLayout()
-        filter_bar.setSpacing(6)
+        filter_bar = QGridLayout()
+        filter_bar.setHorizontalSpacing(6)
+        filter_bar.setVerticalSpacing(6)
         self.preset_ja_zh_btn = QPushButton("只留日語音軌 + 中文字幕")
         self.preset_ja_zh_btn.setToolTip("保留日語音軌與所有中文字幕（繁／簡／粵等），取消其他語系")
         self.preset_ja_zh_btn.clicked.connect(lambda: self.apply_track_preset("ja-zh"))
@@ -1267,22 +1516,18 @@ class MainWindow(QMainWindow):
         self.reset_names_btn.clicked.connect(self.reset_track_names)
         self.keep_forced_check = QCheckBox("篩選時保留強制字幕")
         self.keep_forced_check.setChecked(True)
-        for btn in (
-            self.preset_ja_zh_btn,
-            self.preset_drop_west_btn,
-            self.lang_rule_btn,
-            self.drop_comm_btn,
-            self.keep_all_btn,
-            self.reset_names_btn,
-        ):
-            filter_bar.addWidget(btn)
-        filter_bar.addWidget(self.keep_forced_check)
-        filter_bar.addStretch(1)
+        # 兩排：左邊快篩、右邊整理；視窗變窄時按鈕不會被截字
+        for col, btn in enumerate((self.preset_ja_zh_btn, self.preset_drop_west_btn, self.lang_rule_btn)):
+            filter_bar.addWidget(btn, 0, col)
+        for col, btn in enumerate((self.drop_comm_btn, self.keep_all_btn, self.reset_names_btn)):
+            filter_bar.addWidget(btn, 1, col)
+        filter_bar.addWidget(self.keep_forced_check, 1, 3)
+        filter_bar.setColumnStretch(4, 1)
         tracks_layout.addLayout(filter_bar)
 
         self.track_table = QTableWidget(0, 7)
         self.track_table.setHorizontalHeaderLabels(
-            ["保留", "類型", "ID", "語系", "名稱（可直接修改）", "格式 / 資訊", "標記"]
+            ["保留", "類型", "ID", "語系", "名稱（可直接修改）", "格式 / 資訊", "標記 / 套用對齊數據"]
         )
         self.track_table.verticalHeader().setVisible(False)
         self.track_table.setAlternatingRowColors(True)
@@ -1295,8 +1540,14 @@ class MainWindow(QMainWindow):
         t_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         t_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         t_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        t_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        t_header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        t_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        t_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        t_header.setMinimumSectionSize(36)
+        self.track_table.setColumnWidth(5, 190)
+        self.track_table.setColumnWidth(6, 270)
+        t_header.setStretchLastSection(False)
+        self.track_table.setMinimumHeight(220)
+        self.track_table.setToolTip("「標記 / 套用對齊數據」欄可選擇該軌要套用哪一組對齊數據（offset 與速度比）；同檔內音軌對齊後會自動套用新數據。")
         self.track_table.itemChanged.connect(self._on_table_check_changed)
         tracks_layout.addWidget(self.track_table, 1)
 
@@ -1344,21 +1595,24 @@ class MainWindow(QMainWindow):
         self._clear_result()
 
     def _card(self, title: str, hint: str, side: str, *, clearable: bool):
+        """左側「參考 MKV」卡片：挑選要當對齊基準的參考音軌。"""
         card = QFrame()
         card.setObjectName("card")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(5)
+        layout.setSpacing(6)
         heading = QLabel(title)
         heading.setObjectName("section")
         hint_label = QLabel(hint)
         hint_label.setObjectName("hint")
         hint_label.setWordWrap(True)
-        path_label = QLabel("尚未選擇")
+        path_label = ElidedLabel("尚未選擇")
         path_label.setObjectName("path")
-        path_label.setWordWrap(True)
         combo = QComboBox()
         combo.setEnabled(False)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(18)
+        combo.setToolTip("參考音軌：右側要對齊的音軌，都會以這一條的時間軸為準")
         combo.currentIndexChanged.connect(lambda *_: self._on_track_changed(side))
         note = QLabel("")
         note.setWordWrap(True)
@@ -1367,35 +1621,153 @@ class MainWindow(QMainWindow):
         browse = QPushButton("瀏覽…")
         browse.clicked.connect(lambda: self.browse(side))
         btn_row.addWidget(browse)
-        clear_btn: QPushButton | None = None
-        if clearable:
-            clear_btn = QPushButton("清除")
-            clear_btn.setEnabled(False)
-            clear_btn.clicked.connect(self.clear_external)
-            btn_row.addWidget(clear_btn)
         btn_row.addStretch(1)
         layout.addWidget(heading)
         layout.addWidget(hint_label)
         layout.addWidget(path_label)
         layout.addWidget(combo)
-        if side == "external":
-            meta_row = QHBoxLayout()
-            meta_row.setSpacing(6)
-            meta_row.addWidget(QLabel("合併名稱"))
-            self.external_name_edit = QLineEdit()
-            self.external_name_edit.setPlaceholderText("如：國語配音、台灣配音、粵語（可隨時改）")
-            self.external_name_edit.setEnabled(False)
-            self.external_name_edit.textChanged.connect(self._on_card_external_name_edited)
-            meta_row.addWidget(self.external_name_edit, 1)
-            meta_row.addWidget(QLabel("語系"))
-            self.external_lang_combo = QComboBox()
-            for code, display in _EXTERNAL_LANG_CHOICES:
-                self.external_lang_combo.addItem(display, code)
-            self.external_lang_combo.setEnabled(False)
-            self.external_lang_combo.currentIndexChanged.connect(self._on_card_external_lang_changed)
-            meta_row.addWidget(self.external_lang_combo)
-            layout.addLayout(meta_row)
         layout.addWidget(note)
+        layout.addLayout(btn_row)
+        layout.addStretch(1)
+        return card, path_label, combo, note, None
+
+    def _build_source_card(self):
+        """右側「待對齊音軌」卡片：同檔內音軌（勾選）＋外部音訊／其他 MKV 來源。"""
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        heading = QLabel("待對齊音軌")
+        heading.setObjectName("section")
+        hint = QLabel("拖入外部音訊或其他 MKV 加入清單；或在下方勾選本檔其他音軌重新對齊。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(heading)
+        layout.addWidget(hint)
+
+        group = QFrame()
+        group.setObjectName("subcard")
+        group_layout = QVBoxLayout(group)
+        group_layout.setContentsMargins(10, 8, 10, 8)
+        group_layout.setSpacing(4)
+        self.same_file_realign_check = QCheckBox("同檔內音軌重新對齊")
+        self.same_file_realign_check.setToolTip(
+            "以左側選的參考音軌為基準，把同一個 MKV 內其他音軌重新對齊。\n"
+            "勾選要重新對齊的音軌後按「對齊」，新的偏移與速度比會直接覆蓋該音軌原本的對齊數據，\n"
+            "不會在下方新增重複音軌。"
+        )
+        self.same_file_realign_check.setEnabled(False)
+        self.same_file_realign_check.toggled.connect(self._on_same_file_realign_toggled)
+        self.reference_label = ElidedLabel("參考音軌（左）：—")
+        self.reference_label.setObjectName("hint")
+        group_layout.addWidget(self.same_file_realign_check)
+        group_layout.addWidget(self.reference_label)
+        tools_row = QHBoxLayout()
+        tools_row.setContentsMargins(0, 0, 0, 0)
+        tools_row.setSpacing(6)
+        self.in_place_all_btn = QPushButton("全選")
+        self.in_place_none_btn = QPushButton("全不選")
+        self.in_place_all_btn.clicked.connect(lambda: self._set_all_in_place(True))
+        self.in_place_none_btn.clicked.connect(lambda: self._set_all_in_place(False))
+        tools_hint = ElidedLabel("勾選的音軌會重新對齊，並覆蓋它原本的對齊數據")
+        tools_hint.setObjectName("hint")
+        tools_row.addWidget(self.in_place_all_btn)
+        tools_row.addWidget(self.in_place_none_btn)
+        tools_row.addWidget(tools_hint, 1)
+        self.in_place_tools = QWidget()
+        self.in_place_tools.setLayout(tools_row)
+        self.in_place_tools.setVisible(False)
+        group_layout.addWidget(self.in_place_tools)
+        layout.addWidget(group)
+
+        self.external_list = QListWidget()
+        self.external_list.setMinimumHeight(108)
+        self.external_list.setMaximumHeight(190)
+        self.external_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.external_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.external_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.external_list.setWordWrap(False)
+        self.external_list.setToolTip("點選項目可查看對齊結果；同檔內音軌前面的勾選框＝要重新對齊")
+        self.external_list.currentRowChanged.connect(self._on_external_list_row_changed)
+        self.external_list.itemChanged.connect(self._on_external_list_item_changed)
+        layout.addWidget(self.external_list, 1)
+
+        # 目前選中來源的細節（同檔內音軌的名稱與語系直接在下方軌道表修改，所以不顯示）
+        self.source_detail = QWidget()
+        grid = QGridLayout(self.source_detail)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        path_label = ElidedLabel("尚未選擇")
+        path_label.setObjectName("path")
+        combo = QComboBox()
+        combo.setEnabled(False)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(18)
+        combo.currentIndexChanged.connect(lambda *_: self._on_track_changed("external"))
+        self.external_name_edit = QLineEdit()
+        self.external_name_edit.setPlaceholderText("合併後名稱，如：國語配音")
+        self.external_name_edit.setToolTip("合併進 MKV 後的音軌名稱，如：國語配音、台灣配音、粵語（可隨時改）")
+        self.external_name_edit.setEnabled(False)
+        self.external_name_edit.textChanged.connect(self._on_card_external_name_edited)
+        self.external_lang_combo = QComboBox()
+        for code, display in _EXTERNAL_LANG_CHOICES:
+            self.external_lang_combo.addItem(display, code)
+        self.external_lang_combo.setEnabled(False)
+        self.external_lang_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.external_lang_combo.setMinimumContentsLength(8)
+        self.external_lang_combo.view().setMinimumWidth(230)
+        self.external_lang_combo.currentIndexChanged.connect(self._on_card_external_lang_changed)
+        grid.addWidget(QLabel("檔案"), 0, 0)
+        grid.addWidget(path_label, 0, 1, 1, 3)
+        grid.addWidget(QLabel("音軌"), 1, 0)
+        grid.addWidget(combo, 1, 1, 1, 3)
+        grid.addWidget(QLabel("名稱"), 2, 0)
+        grid.addWidget(self.external_name_edit, 2, 1)
+        grid.addWidget(QLabel("語系"), 2, 2)
+        grid.addWidget(self.external_lang_combo, 2, 3)
+        grid.setColumnStretch(1, 3)
+        grid.setColumnStretch(3, 2)
+        layout.addWidget(self.source_detail)
+
+        note = QLabel("")
+        note.setWordWrap(True)
+        note.setObjectName("warning")
+        layout.addWidget(note)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.add_external_button = QPushButton("＋ 音軌 / MKV")
+        self.add_external_button.setToolTip("新增一個或多個外部音軌、其他 MKV 或字幕檔")
+        self.add_external_button.clicked.connect(lambda: self.browse("external"))
+        self.add_movie_as_source_button = QPushButton("＋ 內軌副本")
+        self.add_movie_as_source_button.setToolTip(
+            "把本 MKV 的另一條音軌複製一份加入清單，對齊後會「新增」成一條額外音軌（原音軌保留）。\n"
+            "若只想直接重新對齊原音軌，請改用上方「同檔內音軌重新對齊」。"
+        )
+        self.add_movie_as_source_button.setEnabled(False)
+        self.add_movie_as_source_button.clicked.connect(self.add_current_movie_as_source)
+        self.add_subtitle_button = QPushButton("＋ 字幕")
+        self.add_subtitle_button.setToolTip("新增外部字幕檔（.srt/.ass/.sup/.mks 等），可套用對齊後的偏移與速度比一起合併")
+        self.add_subtitle_button.clicked.connect(self.browse_subtitles)
+        self.remove_external_button = QPushButton("移除")
+        self.remove_external_button.setToolTip("從清單移除目前選中的音軌來源")
+        self.remove_external_button.setEnabled(False)
+        self.remove_external_button.clicked.connect(self.remove_active_external)
+        clear_btn = QPushButton("清空")
+        clear_btn.setEnabled(False)
+        clear_btn.clicked.connect(self.clear_external)
+        for btn in (
+            self.add_external_button,
+            self.add_movie_as_source_button,
+            self.add_subtitle_button,
+            self.remove_external_button,
+            clear_btn,
+        ):
+            btn_row.addWidget(btn)
+        btn_row.addStretch(1)
         layout.addLayout(btn_row)
         return card, path_label, combo, note, clear_btn
 
@@ -1409,8 +1781,8 @@ class MainWindow(QMainWindow):
         title = QLabel("取樣範圍")
         title.setObjectName("section")
         hint = QLabel(
-            "片頭若是片廠廣告，把起點填到正片開始之後。參考影片和外部音軌可以各填各的。"
-            "比對區間直接填幾分幾秒；這次只比這一段，不會先用較短的開頭就結束。"
+            "片頭有廣告時，把起點填到正片開始之後；參考與待對齊音軌的起點可各填各的。"
+            "比對區間＝只比這一段。"
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
@@ -1615,66 +1987,310 @@ class MainWindow(QMainWindow):
         if side == "movie":
             caption = "選擇 MKV"
             kind = "影片 (*.mkv *.mk3d *.mks *.mp4 *.m4v *.mov);;所有檔案 (*.*)"
+            picked, _used = QFileDialog.getOpenFileName(self, caption, "", kind)
+            if picked:
+                self.take_paths([picked], "movie")
         else:
-            caption = "選擇外部音軌"
-            kind = "音訊 (*.wav *.flac *.mp3 *.m4a *.aac *.ac3 *.eac3 *.dts *.mka *.ogg *.opus *.mkv);;所有檔案 (*.*)"
-        picked, _used = QFileDialog.getOpenFileName(self, caption, "", kind)
-        if picked:
-            self.take_paths([picked], side)
+            caption = "新增外部音軌、MKV 或字幕（可複選）"
+            kind = (
+                "音訊 / MKV / 字幕 (*.wav *.flac *.mp3 *.m4a *.aac *.ac3 *.eac3 *.dts *.mka *.ogg *.opus "
+                "*.mkv *.mk3d *.mp4 *.m4v *.mov *.srt *.ass *.ssa *.sup *.mks *.vtt);;所有檔案 (*.*)"
+            )
+            picked_list, _used = QFileDialog.getOpenFileNames(self, caption, "", kind)
+            if picked_list:
+                self.take_paths(picked_list, "external")
 
-    def clear_external(self) -> None:
+    def browse_subtitles(self) -> None:
+        if self._running():
+            self._append("工作進行中，先停止再新增字幕。")
+            return
+        caption = "新增外部字幕（可複選）"
+        kind = "字幕 (*.srt *.ass *.ssa *.sup *.sub *.idx *.vtt *.mks *.mkv);;所有檔案 (*.*)"
+        picked_list, _used = QFileDialog.getOpenFileNames(self, caption, "", kind)
+        for picked in picked_list:
+            self.add_subtitle_path(Path(picked))
+
+    # --- 多來源外部音軌／字幕管理 ---
+
+    def _active_source(self) -> ExternalSource | None:
+        if self._active_ext_uid is not None:
+            for src in self.external_sources:
+                if src.uid == self._active_ext_uid:
+                    return src
+        if self.external_sources:
+            self._active_ext_uid = self.external_sources[0].uid
+            return self.external_sources[0]
+        return None
+
+    def _source_by_uid(self, uid: int | None) -> ExternalSource | None:
+        if uid is None:
+            return None
+        for src in self.external_sources:
+            if src.uid == uid:
+                return src
+        return None
+
+    def _source_number(self, uid: int) -> int:
+        for idx, src in enumerate(self.external_sources, start=1):
+            if src.uid == uid:
+                return idx
+        return 0
+
+    def _is_same_as_movie(self, path: Path) -> bool:
+        movie_path = self.paths.get("movie")
+        if movie_path is None:
+            return False
+        try:
+            return path.resolve() == movie_path.resolve()
+        except OSError:
+            return str(path) == str(movie_path)
+
+    def _sync_same_file_checkbox(self) -> None:
+        if not hasattr(self, "same_file_realign_check"):
+            return
+        has_in_place = any(s.in_place for s in self.external_sources)
+        self._syncing_same_file_check = True
+        try:
+            self.same_file_realign_check.setChecked(has_in_place)
+        finally:
+            self._syncing_same_file_check = False
+
+    def _clear_in_place_sources(self) -> None:
+        in_place_uids = {s.uid for s in self.external_sources if s.in_place}
+        if not in_place_uids:
+            return
+        self.external_sources = [s for s in self.external_sources if not s.in_place]
+        for tid, suid in list(self.movie_track_sync_source.items()):
+            if suid in in_place_uids:
+                self.movie_track_sync_source[tid] = None
+        for esub in self.external_subtitles:
+            if esub.source_uid in in_place_uids:
+                esub.source_uid = None
+        for s in self.external_sources:
+            if s.sync_source_uid in in_place_uids:
+                s.sync_source_uid = None
+        if self._active_ext_uid in in_place_uids:
+            self._active_ext_uid = self.external_sources[0].uid if self.external_sources else None
+
+    def _populate_in_place_sources(self) -> list[ExternalSource]:
+        """以左側參考音軌為準，把同檔內其他音軌列在右側清單供勾選重新對齊（記住各軌的勾選狀態）。"""
+        movie_info = self.infos.get("movie")
+        if movie_info is None or len(movie_info.tracks) < 2:
+            self._append("目標 MKV 需至少有 2 條音軌，才能進行同檔內音軌重新對齊。")
+            return []
+        ref_track = self._selected("movie")
+        ref_tid = ref_track.track_id if ref_track is not None else movie_info.tracks[0].track_id
+        for old in self.external_sources:
+            old_track = old.selected_track()
+            if old.in_place and old_track is not None:
+                self._in_place_checked[old_track.track_id] = old.realign_selected
+        self._clear_in_place_sources()
+        created: list[ExternalSource] = []
+        for idx, track in enumerate(movie_info.tracks):
+            if track.track_id == ref_tid:
+                continue
+            uid = self._next_ext_uid
+            self._next_ext_uid += 1
+            checked = self._in_place_checked.get(track.track_id, True)
+            src = ExternalSource(
+                uid=uid,
+                path=movie_info.path,
+                info=movie_info,
+                track_index=idx,
+                keep=False,
+                name_override=track.name,
+                in_place=True,
+                realign_selected=checked,
+            )
+            self.external_sources.append(src)
+            if checked:
+                self.movie_track_sync_source[track.track_id] = src.uid
+            created.append(src)
+        if created:
+            self._active_ext_uid = created[0].uid
+            if self.suffix_edit.text().strip() == "_kept":
+                self.suffix_edit.setText("_aligned")
+            ref_text = ref_track.label() if ref_track is not None else f"#{ref_tid}"
+            self._append(
+                f"同檔內音軌對齊：以 {ref_text} 為參考，列出其他 {len(created)} 條音軌。"
+                "勾選要重新對齊的音軌後，按「對齊」。"
+            )
+        return created
+
+    def _apply_in_place_check(self, src: ExternalSource, checked: bool) -> None:
+        """同檔內音軌的勾選：勾選＝要重新對齊並把結果套用到原音軌；取消＝該音軌維持原本時間。"""
+        src.realign_selected = checked
+        track = src.selected_track()
+        if track is None:
+            return
+        self._in_place_checked[track.track_id] = checked
+        if checked:
+            self.movie_track_sync_source[track.track_id] = src.uid
+        elif self.movie_track_sync_source.get(track.track_id) == src.uid:
+            self.movie_track_sync_source[track.track_id] = None
+
+    def _set_all_in_place(self, checked: bool) -> None:
         if self._running():
             return
-        self.tokens["external"] += 1
-        self.paths["external"] = None
-        self.infos["external"] = None
-        self.external_keep = True
-        self.external_name_override = None
-        self.external_lang_override = ""
-        self.external_path_label.setText("尚未選擇")
-        self.external_path_label.setToolTip("")
-        self.external_combo.blockSignals(True)
-        self.external_combo.clear()
-        self.external_combo.blockSignals(False)
-        self.external_combo.setEnabled(False)
-        self.external_name_edit.blockSignals(True)
-        self.external_name_edit.clear()
-        self.external_name_edit.blockSignals(False)
-        self.external_name_edit.setEnabled(False)
-        self.external_lang_combo.blockSignals(True)
-        self.external_lang_combo.setCurrentIndex(0)
-        self.external_lang_combo.blockSignals(False)
-        self.external_lang_combo.setEnabled(False)
-        self.external_note.setText("")
-        if self.suffix_edit.text().strip() == "_aligned":
-            self.suffix_edit.setText("_kept")
-        self._clear_result()
+        for src in self.external_sources:
+            if src.in_place:
+                self._apply_in_place_check(src, checked)
+        self._refresh_external_list()
         self._rebuild_track_table()
         self._refresh_buttons()
 
-    def take_paths(self, paths, target: str = "auto") -> None:
-        if self._running():
-            self._append("工作進行中，這次拖放先略過。")
+    def _refresh_reference_label(self) -> None:
+        if not hasattr(self, "reference_label"):
             return
-        assignment = assign_dropped_files(paths, target)
-        for ignored in assignment.ignored:
-            self._append(f"略過 {ignored}")
-        if assignment.movie is not None:
-            self._set_side("movie", assignment.movie)
-        if assignment.external is not None:
-            self._set_side("external", assignment.external)
-        if assignment.movie is None and assignment.external is None and not assignment.ignored:
-            self._append("沒有收到檔案。")
+        ref = self._selected("movie")
+        self.reference_label.setText(f"參考音軌（左）：{ref.label()}" if ref is not None else "參考音軌（左）：尚未載入 MKV")
 
-    def _set_side(self, side: str, path: Path) -> None:
-        self.paths[side] = path
-        self.infos[side] = None
-        if side == "movie":
-            self.movie_track_edits.clear()
+    def _on_same_file_realign_toggled(self, checked: bool) -> None:
+        if self._syncing_same_file_check or self._running():
+            return
+        if checked:
+            created = self._populate_in_place_sources()
+            if not created:
+                self._sync_same_file_checkbox()
+                return
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            self._refresh_buttons()
         else:
+            self._clear_in_place_sources()
+            if not self.external_sources and not self.external_subtitles and self.suffix_edit.text().strip() == "_aligned":
+                self.suffix_edit.setText("_kept")
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            self._refresh_buttons()
+
+    def _sync_legacy_external_attrs(self) -> None:
+        src = self._active_source()
+        if src is None:
+            self.paths["external"] = None
+            self.infos["external"] = None
             self.external_keep = True
             self.external_name_override = None
             self.external_lang_override = ""
+            self.result = None
+            self._auto_result = None
+        else:
+            self.paths["external"] = src.path
+            self.infos["external"] = src.info
+            self.external_keep = src.keep
+            self.external_name_override = src.name_override
+            self.external_lang_override = src.lang_override
+            self.result = src.result
+            self._auto_result = src.auto_result
+
+    def _source_status_badge(self, src: ExternalSource) -> str:
+        if src.info is None:
+            return src.note or "讀取中…"
+        if not src.info.tracks:
+            return "無音軌"
+        if self._aligning_ext_uid == src.uid and self._running():
+            return "對齊中…"
+        res = src.result
+        if res is not None and res.accepted:
+            if res.manual_adjusted:
+                return f"手動微調 {res.delay_ms:+d} ms"
+            if res.piecewise and len(res.segments) >= 2:
+                return f"已對齊（分段 {len(res.segments)} 段）"
+            ratio = "" if (res.ratio_num == res.ratio_den) else f"，速度比 {res.ratio_num}/{res.ratio_den}"
+            warn = "⚠ " if res.cut_mismatch else ""
+            return f"{warn}已對齊 {res.delay_ms:+d} ms{ratio}"
+        if res is not None:
+            return "對齊未通過"
+        return "待對齊"
+
+    def _refresh_external_list(self) -> None:
+        if not hasattr(self, "external_list"):
+            return
+        self._syncing_ext_list = True
+        try:
+            self.external_list.clear()
+            selected_row = -1
+            movie_path = self.paths.get("movie")
+            for idx, src in enumerate(self.external_sources):
+                track = src.selected_track()
+                badge = self._source_status_badge(src)
+                if src.in_place:
+                    t_lbl = track.label() if track is not None else "（無音軌）"
+                    label = f"{t_lbl} — {badge}"
+                    item = QListWidgetItem(label)
+                    item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled
+                        | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    item.setCheckState(
+                        Qt.CheckState.Checked if src.realign_selected else Qt.CheckState.Unchecked
+                    )
+                else:
+                    same_mkv = self._is_same_as_movie(src.path)
+                    prefix = "[同檔內軌] " if same_mkv else ""
+                    t_tag = f"#{track.track_id}" if track is not None else ""
+                    keep_mark = "✓" if src.keep else "○"
+                    label = f"#{idx + 1} {keep_mark} {prefix}{src.path.name}"
+                    if t_tag:
+                        label += f" ({t_tag})"
+                    label += f" — {badge}"
+                    item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, src.uid)
+                item.setToolTip(f"{label}\n{src.path}")
+                self.external_list.addItem(item)
+                if src.uid == self._active_ext_uid:
+                    selected_row = idx
+            if selected_row >= 0:
+                self.external_list.setCurrentRow(selected_row)
+        finally:
+            self._syncing_ext_list = False
+        self._sync_same_file_checkbox()
+        self._refresh_reference_label()
+
+    def _on_external_list_item_changed(self, item: QListWidgetItem) -> None:
+        if self._syncing_ext_list:
+            return
+        uid = item.data(Qt.ItemDataRole.UserRole)
+        if uid is None:
+            return
+        src = self._source_by_uid(int(uid))
+        if src is None or not src.in_place:
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        if src.realign_selected == checked:
+            return
+        self._apply_in_place_check(src, checked)
+        self._rebuild_track_table()
+        self._refresh_buttons()
+
+    def _on_external_list_row_changed(self, row: int) -> None:
+        if self._syncing_ext_list or row < 0 or row >= len(self.external_sources):
+            return
+        src = self.external_sources[row]
+        if src.uid == self._active_ext_uid:
+            return
+        self._active_ext_uid = src.uid
+        self._sync_active_source_ui()
+        self._rebuild_track_table()
+        self._refresh_buttons()
+
+    def _sync_active_source_ui(self) -> None:
+        self._sync_legacy_external_attrs()
+        src = self._active_source()
+        if hasattr(self, "source_detail"):
+            # 同檔內音軌的軌道固定、名稱與語系在下方軌道表改，所以不顯示來源細節
+            self.source_detail.setVisible(not (src is not None and src.in_place))
+            self.in_place_tools.setVisible(any(s.in_place for s in self.external_sources))
+        if src is None:
+            self.external_path_label.setText("尚未選擇")
+            self.external_path_label.setToolTip("")
+            self.external_combo.blockSignals(True)
+            self.external_combo.clear()
+            self.external_combo.blockSignals(False)
+            self.external_combo.setEnabled(False)
             self.external_name_edit.blockSignals(True)
             self.external_name_edit.clear()
             self.external_name_edit.blockSignals(False)
@@ -1683,21 +2299,313 @@ class MainWindow(QMainWindow):
             self.external_lang_combo.setCurrentIndex(0)
             self.external_lang_combo.blockSignals(False)
             self.external_lang_combo.setEnabled(False)
-            if self.suffix_edit.text().strip() == "_kept":
-                self.suffix_edit.setText("_aligned")
-        label = self.movie_path_label if side == "movie" else self.external_path_label
-        combo = self.movie_combo if side == "movie" else self.external_combo
-        note = self.movie_note if side == "movie" else self.external_note
-        label.setText(path.name)
-        label.setToolTip(str(path))
-        combo.clear()
-        combo.setEnabled(False)
-        note.setText("讀取軌道…")
-        self._clear_result()
+            self.external_note.setText("")
+            self._clear_result_display_only()
+            return
+
+        self.external_path_label.setText(src.path.name)
+        self.external_path_label.setToolTip(str(src.path))
+        self._filling_tracks = True
+        self.external_combo.blockSignals(True)
+        try:
+            self.external_combo.clear()
+            if src.info is not None:
+                for index, track in enumerate(src.info.tracks):
+                    self.external_combo.addItem(track.label(), index)
+                if src.info.tracks:
+                    idx = max(0, min(src.track_index, len(src.info.tracks) - 1))
+                    src.track_index = idx
+                    self.external_combo.setCurrentIndex(idx)
+        finally:
+            self.external_combo.blockSignals(False)
+            self._filling_tracks = False
+        has_tracks = src.info is not None and bool(src.info.tracks)
+        self.external_combo.setEnabled(has_tracks)
+
+        self.external_name_edit.blockSignals(True)
+        self.external_name_edit.setText(src.effective_name() if has_tracks else "")
+        self.external_name_edit.blockSignals(False)
+        self.external_name_edit.setEnabled(has_tracks)
+
+        self.external_lang_combo.blockSignals(True)
+        lidx = next(
+            (i for i, (code, _) in enumerate(_EXTERNAL_LANG_CHOICES) if code == src.lang_override),
+            0,
+        )
+        self.external_lang_combo.setCurrentIndex(lidx)
+        self.external_lang_combo.blockSignals(False)
+        self.external_lang_combo.setEnabled(has_tracks)
+
+        if src.info is None:
+            self.external_note.setText(src.note or "讀取軌道…")
+        elif not src.info.tracks:
+            self.external_note.setText("此檔案沒有音軌")
+        else:
+            self.external_note.setText(src.note)
+
+        if src.result is not None:
+            self._sync_manual_spins(src.result)
+            self._render_result(src.result, scroll_to_ext=False, rebuild_table=False)
+        else:
+            self._clear_result_display_only()
+
+    def add_external_path(
+        self,
+        path: Path,
+        *,
+        info: MediaInfo | None = None,
+        preferred_track_index: int | None = None,
+    ) -> ExternalSource:
+        uid = self._next_ext_uid
+        self._next_ext_uid += 1
+        src = ExternalSource(uid=uid, path=Path(path), info=info, note="" if info is not None else "讀取軌道…")
+        if info is not None and info.tracks:
+            if preferred_track_index is not None and 0 <= preferred_track_index < len(info.tracks):
+                src.track_index = preferred_track_index
+            else:
+                src.track_index = next((i for i, t in enumerate(info.tracks) if t.default), 0)
+            sel = src.selected_track()
+            src.name_override = sel.name if sel is not None else None
+        self.external_sources.append(src)
+        self._active_ext_uid = src.uid
+        if self.suffix_edit.text().strip() == "_kept":
+            self.suffix_edit.setText("_aligned")
+        if info is not None:
+            self._attach_source_subtitles(src, info)
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            self._refresh_buttons()
+            return src
+        src.token = 1
+        self._refresh_external_list()
+        self._sync_active_source_ui()
         self._rebuild_track_table()
-        self.tokens[side] += 1
-        token = self.tokens[side]
-        worker = IdentifyWorker(side, token, self.mkvmerge, path)
+        worker = IdentifyWorker(f"ext:{src.uid}", src.token, self.mkvmerge, src.path)
+        worker.succeeded.connect(self._on_identified)
+        worker.failed.connect(self._on_identify_failed)
+        self._keep(worker)
+        worker.start()
+        self._refresh_buttons()
+        return src
+
+    def add_external_media(
+        self,
+        info: MediaInfo,
+        *,
+        preferred_track_index: int | None = None,
+    ) -> ExternalSource:
+        """直接新增一個已辨識的外部音軌／MKV 來源（供測試或重用原 MKV 資訊）。"""
+        return self.add_external_path(info.path, info=info, preferred_track_index=preferred_track_index)
+
+    def add_current_movie_as_source(self, *, auto_link_movie_track: bool = False) -> ExternalSource | None:
+        if self._running():
+            return None
+        movie_info = self.infos.get("movie")
+        if movie_info is None or not movie_info.tracks:
+            self._append("請先載入含有音軌的目標 MKV。")
+            return None
+        cur_idx = self.movie_combo.currentData()
+        pref = 0
+        if len(movie_info.tracks) >= 2 and cur_idx is not None:
+            pref = next((i for i in range(len(movie_info.tracks)) if i != int(cur_idx)), 0)
+        src = self.add_external_path(movie_info.path, info=movie_info, preferred_track_index=pref)
+        sel = src.selected_track()
+        if auto_link_movie_track and sel is not None:
+            # 同檔內音軌重對齊：預設直接把對齊數據套用到原 MKV 的對應音軌上，不重複新增一條音軌
+            src.keep = False
+            self.movie_track_sync_source[sel.track_id] = src.uid
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            self._refresh_buttons()
+        sel_text = sel.label() if sel is not None else ""
+        self._append(f"已將目標 MKV 加入右側音軌來源 #{self._source_number(src.uid)}：{movie_info.path.name}（預設選取 {sel_text}）")
+        return src
+
+    def _attach_source_subtitles(self, src: ExternalSource, info: MediaInfo) -> None:
+        """當右側來源是另一個 MKV 且內含字幕軌時，自動掛載成外部字幕並預設跟隨該來源的對齊參數。"""
+        if not info.subtitles:
+            return
+        movie_path = self.paths.get("movie")
+        if movie_path is not None and src.path.resolve() == movie_path.resolve():
+            return
+        # 先清掉同一個 src.uid 舊有的自動掛載字幕
+        self.external_subtitles = [s for s in self.external_subtitles if s.source_uid != src.uid or s.path != src.path]
+        for sub in info.subtitles:
+            self.add_external_subtitle(src.path, sub, source_uid=src.uid, keep=True, refresh=False)
+
+    def add_subtitle_path(self, path: Path) -> None:
+        p = Path(path)
+        if not p.is_file():
+            self._append(f"找不到字幕檔：{p}")
+            return
+        sub_req_id = self._next_sub_uid
+        self._next_sub_uid += 1
+        token = self._sub_tokens.get(sub_req_id, 0) + 1
+        self._sub_tokens[sub_req_id] = token
+        worker = IdentifyWorker(f"sub:{sub_req_id}", token, self.mkvmerge, p)
+        worker.succeeded.connect(self._on_identified)
+        worker.failed.connect(self._on_identify_failed)
+        self._keep(worker)
+        worker.start()
+
+    def add_external_subtitle(
+        self,
+        path: Path,
+        track: SubtitleTrack,
+        *,
+        source_uid: int | None = None,
+        keep: bool = True,
+        refresh: bool = True,
+    ) -> ExternalSubtitle:
+        uid = self._next_sub_uid
+        self._next_sub_uid += 1
+        if source_uid is None and self._active_source() is not None:
+            source_uid = self._active_source().uid  # type: ignore[union-attr]
+        esub = ExternalSubtitle(
+            uid=uid,
+            path=Path(path),
+            track=track,
+            source_uid=source_uid,
+            keep=keep,
+            name_override=track.name,
+        )
+        self.external_subtitles.append(esub)
+        if self.suffix_edit.text().strip() == "_kept":
+            self.suffix_edit.setText("_aligned")
+        if refresh:
+            self._rebuild_track_table()
+            self._refresh_buttons()
+        return esub
+
+    def remove_active_external(self) -> None:
+        if self._running():
+            return
+        src = self._active_source()
+        if src is None:
+            return
+        removed_uid = src.uid
+        idx = self.external_sources.index(src)
+        self.external_sources.pop(idx)
+        # 移除此來源自帶的字幕，並將指向此來源的其他字幕改為維持原時間
+        self.external_subtitles = [
+            s for s in self.external_subtitles if not (s.source_uid == removed_uid and s.path == src.path)
+        ]
+        for s in self.external_subtitles:
+            if s.source_uid == removed_uid:
+                s.source_uid = None
+        for tid, suid in list(self.movie_track_sync_source.items()):
+            if suid == removed_uid:
+                self.movie_track_sync_source[tid] = None
+        for other in self.external_sources:
+            if other.sync_source_uid == removed_uid:
+                other.sync_source_uid = None
+        if self.external_sources:
+            self._active_ext_uid = self.external_sources[min(idx, len(self.external_sources) - 1)].uid
+        else:
+            self._active_ext_uid = None
+            if self.suffix_edit.text().strip() == "_aligned" and not self.external_subtitles:
+                self.suffix_edit.setText("_kept")
+        self._refresh_external_list()
+        self._sync_active_source_ui()
+        self._rebuild_track_table()
+        self._refresh_buttons()
+
+    def clear_external(self) -> None:
+        if self._running():
+            return
+        self.tokens["external"] += 1
+        self.external_sources.clear()
+        self.external_subtitles.clear()
+        self.movie_sub_sync_source.clear()
+        self._active_ext_uid = None
+        self._align_queue.clear()
+        self._aligning_ext_uid = None
+        if self.suffix_edit.text().strip() == "_aligned":
+            self.suffix_edit.setText("_kept")
+        self._refresh_external_list()
+        self._sync_active_source_ui()
+        self._rebuild_track_table()
+        self._refresh_buttons()
+
+    def take_paths(self, paths, target: str = "auto") -> None:
+        if self._running():
+            self._append("工作進行中，這次拖放先略過。")
+            return
+        if target == "external":
+            files, ignored = collect_external_paths(paths)
+            for ig in ignored:
+                self._append(f"略過 {ig}")
+            for path in files:
+                if path.suffix.lower() in SUBTITLE_EXT:
+                    self.add_subtitle_path(path)
+                else:
+                    self.add_external_path(path)
+            if not files and not ignored:
+                self._append("沒有收到檔案。")
+            return
+
+        if target == "auto" and self.paths.get("movie") is not None:
+            files, ignored = collect_external_paths(paths)
+            for ig in ignored:
+                self._append(f"略過 {ig}")
+            for path in files:
+                if path.suffix.lower() in SUBTITLE_EXT:
+                    self.add_subtitle_path(path)
+                else:
+                    self.add_external_path(path)
+            if not files and not ignored:
+                self._append("沒有收到檔案。")
+            return
+
+        assignment = assign_dropped_files(paths, target)
+        extra_paths: list[Path] = []
+        if target == "auto" and assignment.movie is not None and assignment.ignored:
+            for cand in list(assignment.ignored):
+                if cand.is_file() and cand != assignment.movie and cand != assignment.external:
+                    extra_paths.append(cand)
+                    assignment.ignored.remove(cand)
+        for ignored in assignment.ignored:
+            self._append(f"略過 {ignored}")
+        if assignment.movie is not None:
+            self._set_side("movie", assignment.movie)
+        if assignment.external is not None:
+            if assignment.external.suffix.lower() in SUBTITLE_EXT:
+                self.add_subtitle_path(assignment.external)
+            else:
+                self.add_external_path(assignment.external)
+        for extra in extra_paths:
+            if extra.suffix.lower() in SUBTITLE_EXT:
+                self.add_subtitle_path(extra)
+            else:
+                self.add_external_path(extra)
+        if assignment.movie is None and assignment.external is None and not extra_paths and not assignment.ignored:
+            self._append("沒有收到檔案。")
+
+    def _set_side(self, side: str, path: Path) -> None:
+        if side == "external":
+            self.add_external_path(path)
+            return
+        self.paths["movie"] = path
+        self.infos["movie"] = None
+        self.movie_track_edits.clear()
+        self.movie_sub_sync_source.clear()
+        # 換目標 MKV 時清空所有來源的舊對齊結果
+        for src in self.external_sources:
+            src.result = None
+            src.auto_result = None
+        self.movie_path_label.setText(path.name)
+        self.movie_path_label.setToolTip(str(path))
+        self.movie_combo.clear()
+        self.movie_combo.setEnabled(False)
+        self.movie_note.setText("讀取軌道…")
+        self._refresh_external_list()
+        self._sync_active_source_ui()
+        self._rebuild_track_table()
+        self.tokens["movie"] += 1
+        token = self.tokens["movie"]
+        worker = IdentifyWorker("movie", token, self.mkvmerge, path)
         worker.succeeded.connect(self._on_identified)
         worker.failed.connect(self._on_identify_failed)
         self._keep(worker)
@@ -1706,131 +2614,336 @@ class MainWindow(QMainWindow):
 
     def apply_media(self, side: str, info: MediaInfo) -> None:
         """測試或已有辨識結果時直接填入，不再呼叫 mkvmerge。"""
-        self.paths[side] = info.path
-        self.infos[side] = info
-        self._init_side_edits(side, info)
-        self._show_info(side, info)
-        self._rebuild_track_table()
-        self._refresh_buttons()
+        if side == "movie":
+            self.paths["movie"] = info.path
+            self.infos["movie"] = info
+            self._init_side_edits("movie", info)
+            self._show_info("movie", info)
+            self._rebuild_track_table()
+            self._refresh_buttons()
+            return
+        active = self._active_source()
+        if active is None:
+            self.add_external_path(info.path, info=info)
+        else:
+            active.path = info.path
+            active.info = info
+            active.note = ""
+            active.result = None
+            active.auto_result = None
+            if info.tracks:
+                active.track_index = next((i for i, t in enumerate(info.tracks) if t.default), 0)
+                sel = active.selected_track()
+                active.name_override = sel.name if sel is not None else None
+            else:
+                active.track_index = 0
+                active.name_override = None
+            active.lang_override = ""
+            if self.suffix_edit.text().strip() == "_kept":
+                self.suffix_edit.setText("_aligned")
+            self._attach_source_subtitles(active, info)
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            self._refresh_buttons()
 
     def _init_side_edits(self, side: str, info: MediaInfo) -> None:
         if side == "movie":
             self.movie_track_edits = {t.id: t.name for t in info.all_tracks}
-            if self.paths.get("external") is None and self.suffix_edit.text().strip() == "_aligned":
+            if any(s.in_place for s in self.external_sources):
+                # 換了新的 MKV：舊檔的同檔內音軌清單已失效，一併移除（避免拿舊檔對新參考音軌）
+                self._clear_in_place_sources()
+                self._in_place_checked.clear()
+                self._refresh_external_list()
+                self._sync_active_source_ui()
+            self.movie_sub_sync_source.clear()
+            if not self.external_sources and not self.external_subtitles and self.suffix_edit.text().strip() == "_aligned":
                 self.suffix_edit.setText("_kept")
-        else:
-            self.external_keep = True
-            self.external_name_override = None
-            if self.suffix_edit.text().strip() == "_kept":
-                self.suffix_edit.setText("_aligned")
 
     def _on_identified(self, side: str, token: int, info: object) -> None:
-        if token != self.tokens.get(side):
-            return
         if not isinstance(info, MediaInfo):
             return
-        self.infos[side] = info
-        self._init_side_edits(side, info)
-        self._show_info(side, info)
-        self._rebuild_track_table()
-        duration = f"{info.duration_s / 60:.1f} 分鐘" if info.duration_s else "長度未知"
-        sub_part = f"、{len(info.subtitles)} 條字幕" if info.subtitles else ""
-        self._append(f"{info.path.name}：{len(info.tracks)} 條音軌{sub_part}，{duration}")
-        self._refresh_buttons()
+        if side == "movie":
+            if token != self.tokens.get("movie"):
+                return
+            self.infos["movie"] = info
+            self._init_side_edits("movie", info)
+            self._show_info("movie", info)
+            self._rebuild_track_table()
+            duration = f"{info.duration_s / 60:.1f} 分鐘" if info.duration_s else "長度未知"
+            sub_part = f"、{len(info.subtitles)} 條字幕" if info.subtitles else ""
+            self._append(f"{info.path.name}：{len(info.tracks)} 條音軌{sub_part}，{duration}")
+            self._refresh_buttons()
+            return
+        if side.startswith("ext:"):
+            uid = int(side.split(":", 1)[1])
+            src = self._source_by_uid(uid)
+            if src is None or token != src.token:
+                return
+            src.info = info
+            src.note = ""
+            if info.tracks:
+                src.track_index = next((i for i, t in enumerate(info.tracks) if t.default), 0)
+                sel = src.selected_track()
+                src.name_override = sel.name if sel is not None else None
+                self._attach_source_subtitles(src, info)
+            elif info.subtitles:
+                # 拖入的檔案其實只有字幕軌（例如 .mks 或純字幕 MKV）：轉成外部字幕並移除空的音軌來源
+                self.external_sources = [s for s in self.external_sources if s.uid != src.uid]
+                if self._active_ext_uid == src.uid:
+                    self._active_ext_uid = self.external_sources[0].uid if self.external_sources else None
+                for sub in info.subtitles:
+                    self.add_external_subtitle(info.path, sub, refresh=False)
+                self._append(f"{info.path.name}：偵測到 {len(info.subtitles)} 條字幕，已加入字幕清單。")
+            else:
+                src.note = "此檔案沒有音軌"
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._rebuild_track_table()
+            duration = f"{info.duration_s / 60:.1f} 分鐘" if info.duration_s else "長度未知"
+            sub_part = f"、{len(info.subtitles)} 條字幕" if info.subtitles else ""
+            if info.tracks:
+                self._append(f"{info.path.name}：{len(info.tracks)} 條音軌{sub_part}，{duration}")
+            self._refresh_buttons()
+            return
+        if side.startswith("sub:"):
+            req_id = int(side.split(":", 1)[1])
+            if token != self._sub_tokens.get(req_id):
+                return
+            if not info.subtitles:
+                self._append(f"{info.path.name}：沒有偵測到字幕軌。")
+                return
+            for sub in info.subtitles:
+                self.add_external_subtitle(info.path, sub, refresh=False)
+            self._append(f"已新增外部字幕 {info.path.name}（{len(info.subtitles)} 軌）")
+            self._rebuild_track_table()
+            self._refresh_buttons()
 
     def _on_identify_failed(self, side: str, token: int, message: str) -> None:
-        if token != self.tokens.get(side):
+        if side == "movie":
+            if token != self.tokens.get("movie"):
+                return
+            self.movie_note.setText(message)
+            self._append(message)
+            self._rebuild_track_table()
+            self._refresh_buttons()
             return
-        note = self.movie_note if side == "movie" else self.external_note
-        note.setText(message)
-        self._append(message)
-        self._rebuild_track_table()
-        self._refresh_buttons()
+        if side.startswith("ext:"):
+            uid = int(side.split(":", 1)[1])
+            src = self._source_by_uid(uid)
+            if src is None or token != src.token:
+                return
+            src.note = message
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            self._append(message)
+            self._rebuild_track_table()
+            self._refresh_buttons()
+            return
+        if side.startswith("sub:"):
+            self._append(f"讀取字幕失敗：{message}")
 
     def _show_info(self, side: str, info: MediaInfo) -> None:
-        label = self.movie_path_label if side == "movie" else self.external_path_label
-        combo = self.movie_combo if side == "movie" else self.external_combo
-        note = self.movie_note if side == "movie" else self.external_note
-        label.setText(info.path.name)
-        label.setToolTip(str(info.path))
+        if side != "movie":
+            self._sync_active_source_ui()
+            return
+        self.movie_path_label.setText(info.path.name)
+        self.movie_path_label.setToolTip(str(info.path))
         self._filling_tracks = True
-        combo.blockSignals(True)
+        self.movie_combo.blockSignals(True)
         try:
-            combo.clear()
+            self.movie_combo.clear()
             for index, track in enumerate(info.tracks):
-                combo.addItem(track.label(), index)
+                self.movie_combo.addItem(track.label(), index)
             if info.tracks:
                 default = next((i for i, track in enumerate(info.tracks) if track.default), 0)
-                combo.setCurrentIndex(default)
+                self.movie_combo.setCurrentIndex(default)
         finally:
-            combo.blockSignals(False)
+            self.movie_combo.blockSignals(False)
             self._filling_tracks = False
-        combo.setEnabled(bool(info.tracks))
-        if side == "external":
-            ext_sel = self._selected("external")
-            self.external_name_override = ext_sel.name if ext_sel is not None else None
-            self.external_name_edit.blockSignals(True)
-            self.external_name_edit.setText(ext_sel.name if ext_sel is not None else "")
-            self.external_name_edit.blockSignals(False)
-            self.external_name_edit.setEnabled(ext_sel is not None)
-            self.external_lang_combo.blockSignals(True)
-            self.external_lang_combo.setCurrentIndex(0)
-            self.external_lang_combo.blockSignals(False)
-            self.external_lang_combo.setEnabled(ext_sel is not None)
-            self.external_lang_override = ""
-        note.setText("" if info.tracks else "此檔案沒有音軌")
+        self.movie_combo.setEnabled(bool(info.tracks))
+        self.movie_note.setText("" if info.tracks else "此檔案沒有音軌")
 
     def _on_track_changed(self, side: str = "") -> None:
         if self._filling_tracks:
             return
         if side == "external":
-            ext_sel = self._selected("external")
-            self.external_name_override = ext_sel.name if ext_sel is not None else None
-            self.external_name_edit.blockSignals(True)
-            self.external_name_edit.setText(ext_sel.name if ext_sel is not None else "")
-            self.external_name_edit.blockSignals(False)
-            self._rebuild_track_table()
-        if self.result is not None:
-            self._clear_result()
-            self.status_label.setText("音軌改了，請重新對齊。")
+            src = self._active_source()
+            if src is not None and src.in_place:
+                return
+            if src is not None:
+                old_track = src.selected_track()
+                data = self.external_combo.currentData()
+                if data is not None:
+                    src.track_index = int(data)
+                ext_sel = src.selected_track()
+                # 若此來源為同檔內軌且原軌原本自動綁定到此來源，換軌時同步移轉綁定
+                if (
+                    self._is_same_as_movie(src.path)
+                    and not src.keep
+                    and old_track is not None
+                    and ext_sel is not None
+                    and old_track.track_id != ext_sel.track_id
+                    and self.movie_track_sync_source.get(old_track.track_id) == src.uid
+                ):
+                    self.movie_track_sync_source[old_track.track_id] = None
+                    self.movie_track_sync_source[ext_sel.track_id] = src.uid
+                src.name_override = ext_sel.name if ext_sel is not None else None
+                src.result = None
+                src.auto_result = None
+                self._refresh_external_list()
+                self._sync_active_source_ui()
+                self.status_label.setText("音軌改了，請重新對齊。")
+        elif side == "movie":
+            any_had = any(s.result is not None for s in self.external_sources)
+            had_in_place = any(s.in_place for s in self.external_sources)
+            for s in self.external_sources:
+                s.result = None
+                s.auto_result = None
+            if had_in_place:
+                self._populate_in_place_sources()
+            self._refresh_external_list()
+            self._sync_active_source_ui()
+            if any_had:
+                self.status_label.setText("參考音軌改了，舊的對齊結果已清除，請重新對齊。")
         self._rebuild_track_table()
+        self._refresh_buttons()
 
     def _selected(self, side: str) -> AudioTrack | None:
-        info = self.infos.get(side)
-        combo = self.movie_combo if side == "movie" else self.external_combo
-        if info is None or combo.currentIndex() < 0:
+        if side == "external":
+            src = self._active_source()
+            return src.selected_track() if src is not None else None
+        info = self.infos.get("movie")
+        if info is None or self.movie_combo.currentIndex() < 0:
             return None
-        index = combo.currentData()
+        index = self.movie_combo.currentData()
         if index is None or index >= len(info.tracks):
             return None
         return info.tracks[int(index)]
 
     # --- 軌道挑選與名稱編輯表格 ---
 
+    def _source_short_tag(self, src: ExternalSource) -> str:
+        if src.result is not None and src.result.accepted:
+            if src.result.piecewise and len(src.result.segments) >= 2 and not src.result.manual_adjusted:
+                return f"分段 {len(src.result.segments)} 段"
+            return f"{src.result.delay_ms:+d}ms, {src.result.ratio_num}/{src.result.ratio_den}"
+        if src.result is not None:
+            return "未通過"
+        return "待對齊"
+
+    def _source_display_title(self, src: ExternalSource) -> str:
+        if src.in_place:
+            tr = src.selected_track()
+            return f"同檔 #{tr.track_id}" if tr is not None else src.path.name
+        return src.path.name
+
+    def _build_sub_sync_combo(self, current_source_uid: int | None, on_change) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("維持原時間", None)
+        selected_idx = 0
+        for idx, src in enumerate(self.external_sources, start=1):
+            if src.selected_track() is None:
+                continue
+            tag = self._source_short_tag(src)
+            combo.addItem(f"來源 #{idx} {self._source_display_title(src)} · {tag}", src.uid)
+            if src.uid == current_source_uid:
+                selected_idx = combo.count() - 1
+        combo.setCurrentIndex(selected_idx)
+        combo.setToolTip("選擇要套用哪一組對齊數據（offset 與速度比）")
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(14)
+        combo.view().setMinimumWidth(340)
+        combo.currentIndexChanged.connect(lambda _i, c=combo: on_change(c.currentData()))
+        return combo
+
+    def _build_ext_audio_sync_combo(self, src: ExternalSource, on_change) -> QComboBox:
+        combo = QComboBox()
+        self_num = self._source_number(src.uid)
+        self_tag = self._source_short_tag(src)
+        combo.addItem(f"來源 #{self_num} 自身 · {self_tag}", None)
+        combo.addItem("維持原時間", -1)
+        selected_idx = 1 if src.sync_source_uid == -1 else 0
+        for idx, other in enumerate(self.external_sources, start=1):
+            if other.uid == src.uid or other.selected_track() is None:
+                continue
+            tag = self._source_short_tag(other)
+            combo.addItem(f"來源 #{idx} {self._source_display_title(other)} · {tag}", other.uid)
+            if other.uid == src.sync_source_uid:
+                selected_idx = combo.count() - 1
+        combo.setCurrentIndex(selected_idx)
+        combo.setToolTip("預設使用此來源本身的對齊結果，也可改為套用其他來源的對齊數據（offset 與速度比）")
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(14)
+        combo.view().setMinimumWidth(340)
+        combo.currentIndexChanged.connect(lambda _i, c=combo: on_change(c.currentData()))
+        return combo
+
+    def _on_movie_track_sync_changed(self, track_id: int, source_uid: int | None) -> None:
+        self.movie_track_sync_source[track_id] = source_uid
+        self._refresh_track_summary()
+        self._refresh_buttons()
+
+    def _on_ext_audio_sync_changed(self, ext_uid: int, sync_source_uid: int | None) -> None:
+        src = self._source_by_uid(ext_uid)
+        if src is not None:
+            src.sync_source_uid = sync_source_uid
+        self._refresh_track_summary()
+        self._refresh_buttons()
+
+    def _on_movie_sub_sync_changed(self, track_id: int, source_uid: int | None) -> None:
+        self._on_movie_track_sync_changed(track_id, source_uid)
+
+    def _on_ext_sub_sync_changed(self, sub_uid: int, source_uid: int | None) -> None:
+        for esub in self.external_subtitles:
+            if esub.uid == sub_uid:
+                esub.source_uid = source_uid
+                break
+        self._refresh_track_summary()
+        self._refresh_buttons()
+
+    def _on_ext_sub_name_edited(self, sub_uid: int, original: str, text: str, widget: QLineEdit) -> None:
+        for esub in self.external_subtitles:
+            if esub.uid == sub_uid:
+                esub.name_override = text
+                break
+        self._update_edit_tooltip(widget, original, text)
+        self._refresh_track_summary()
+        self._refresh_buttons()
+
     def _rebuild_track_table(self) -> None:
         movie_info = self.infos.get("movie")
-        ext_track = self._selected("external")
+        ready_sources = [s for s in self.external_sources if s.selected_track() is not None]
+        # 同檔原地重對齊（in_place=True）不於下方軌道表新增重複音軌，參數直接帶在原 MKV 音軌後方
+        extra_audio_sources = [s for s in ready_sources if not s.in_place]
+        ext_subs = list(self.external_subtitles)
         self._filling_table = True
         self._table_external_edit = None
         self._table_external_row = -1
+        self._table_ext_edits.clear()
+        self._table_ext_rows.clear()
         self.track_table.blockSignals(True)
         try:
             self.track_table.setRowCount(0)
-            if movie_info is None and ext_track is None:
+            if movie_info is None and not extra_audio_sources and not ext_subs:
                 self._refresh_track_summary()
                 return
 
             movie_tracks = movie_info.all_tracks if movie_info is not None else []
-            # 把「★ 新增外部音軌」排在原 MKV 的影片／音軌後面、所有字幕軌前面，一目了然不必往下捲過一堆字幕
+            # 把「★ 新增外部音軌」排在原 MKV 的影片／音軌後面、所有字幕軌前面；外部字幕排在所有原字幕之後
             entries: list[tuple[str, object]] = []
             ext_placed = False
             for track in movie_tracks:
-                if not ext_placed and ext_track is not None and track.type not in {"video", "audio"}:
-                    entries.append(("external", ext_track))
+                if not ext_placed and extra_audio_sources and track.type not in {"video", "audio"}:
+                    for src in extra_audio_sources:
+                        entries.append(("external", src))
                     ext_placed = True
                 entries.append(("movie", track))
-            if not ext_placed and ext_track is not None:
-                entries.append(("external", ext_track))
+            if not ext_placed and extra_audio_sources:
+                for src in extra_audio_sources:
+                    entries.append(("external", src))
+            for esub in ext_subs:
+                entries.append(("ext_sub", esub))
 
             self.track_table.setRowCount(len(entries))
 
@@ -1855,8 +2968,15 @@ class MainWindow(QMainWindow):
                         (2, QTableWidgetItem(f"#{track.id}")),
                         (3, lang_item),
                         (5, QTableWidgetItem(track_detail(track) or "—")),
-                        (6, QTableWidgetItem(track_marks(track) or "—")),
                     ]
+                    if track.type in {"audio", "subtitles"} and ready_sources:
+                        sync_combo = self._build_sub_sync_combo(
+                            self.movie_track_sync_source.get(track.id),
+                            lambda suid, tid=track.id: self._on_movie_track_sync_changed(tid, suid),
+                        )
+                        self.track_table.setCellWidget(row, 6, sync_combo)
+                    else:
+                        cells.append((6, QTableWidgetItem(track_marks(track) or "—")))
                     for col, item in cells:
                         item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                         self.track_table.setItem(row, col, item)
@@ -1871,63 +2991,125 @@ class MainWindow(QMainWindow):
                         )
                     )
                     self.track_table.setCellWidget(row, 4, edit)
-                else:
-                    assert isinstance(obj, AudioTrack)
-                    self._table_external_row = row
+                elif origin == "external":
+                    assert isinstance(obj, ExternalSource)
+                    src = obj
+                    ext_track = src.selected_track()
+                    assert ext_track is not None
+                    self._table_ext_rows[src.uid] = row
+                    if src.uid == self._active_ext_uid:
+                        self._table_external_row = row
                     echeck = QTableWidgetItem()
                     echeck.setFlags(
                         Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable
                     )
-                    echeck.setCheckState(Qt.CheckState.Checked if self.external_keep else Qt.CheckState.Unchecked)
-                    echeck.setData(Qt.ItemDataRole.UserRole, ("external", obj.track_id))
+                    echeck.setCheckState(Qt.CheckState.Checked if src.keep else Qt.CheckState.Unchecked)
+                    echeck.setData(Qt.ItemDataRole.UserRole, ("external", src.uid))
                     self.track_table.setItem(row, 0, echeck)
 
-                    eff_lang = self.external_lang_override or obj.language
+                    eff_lang = src.lang_override or ext_track.language
                     ext_key = language_key(eff_lang, eff_lang if "-" in eff_lang else "")
                     ext_detail_parts = [
                         p
                         for p in (
-                            obj.codec,
-                            channel_label(obj.channels) if obj.channels else "",
+                            ext_track.codec,
+                            channel_label(ext_track.channels) if ext_track.channels else "",
                         )
                         if p
                     ]
-                    if obj.sample_rate:
-                        hz = float(obj.sample_rate)
+                    if ext_track.sample_rate:
+                        hz = float(ext_track.sample_rate)
                         ext_detail_parts.append(f"{hz / 1000:g} kHz" if hz >= 1000 else f"{hz:g} Hz")
-                    if self.result is not None and self.result.accepted:
-                        prefix = "手動微調" if self.result.manual_adjusted else "已對齊"
-                        if self.result.piecewise and len(self.result.segments) >= 2:
-                            ext_mark = f"{prefix} 分段 {len(self.result.segments)} 段"
+                    if src.result is not None and src.result.accepted:
+                        prefix = "手動微調" if src.result.manual_adjusted else "已對齊"
+                        if src.result.piecewise and len(src.result.segments) >= 2 and not src.result.manual_adjusted:
+                            ext_mark = f"{prefix} 分段 {len(src.result.segments)} 段"
                         else:
-                            ext_mark = f"{prefix} --sync {self.result.sync}"
-                    elif self.result is not None:
+                            ext_mark = f"{prefix} --sync {src.result.sync}"
+                    elif src.result is not None:
                         ext_mark = "對齊未通過"
                     else:
                         ext_mark = "待對齊"
 
-                    type_item = QTableWidgetItem("★ 新增外部音軌")
+                    same_mkv = self._is_same_as_movie(src.path)
+                    src_num = self._source_number(src.uid)
+                    type_text = f"★ 新增外部音軌（同檔 #{src_num}）" if same_mkv else (
+                        f"★ 新增外部音軌 #{src_num}" if len(ready_sources) > 1 else "★ 新增外部音軌"
+                    )
+                    type_item = QTableWidgetItem(type_text)
                     type_item.setForeground(QColor("#0A84FF"))
+                    id_text = f"外部 #{ext_track.track_id}" if len(ready_sources) == 1 else f"#{ext_track.track_id} · {src.path.name}"
+                    id_item = QTableWidgetItem(id_text)
+                    id_item.setToolTip(str(src.path))
                     ecells = [
                         (1, type_item),
-                        (2, QTableWidgetItem(f"外部 #{obj.track_id}")),
+                        (2, id_item),
                         (3, QTableWidgetItem(language_display(ext_key))),
                         (5, QTableWidgetItem(" · ".join(ext_detail_parts) or "—")),
-                        (6, QTableWidgetItem(ext_mark)),
                     ]
                     for col, item in ecells:
                         item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                         self.track_table.setItem(row, col, item)
+                    ext_sync_combo = self._build_ext_audio_sync_combo(
+                        src,
+                        lambda suid, uid=src.uid: self._on_ext_audio_sync_changed(uid, suid),
+                    )
+                    self.track_table.setCellWidget(row, 6, ext_sync_combo)
 
-                    ext_name = obj.name if self.external_name_override is None else self.external_name_override
+                    ext_name = src.effective_name()
                     eedit = QLineEdit(ext_name)
                     eedit.setPlaceholderText("輸入合併後的新音軌名稱（如：國語配音）")
-                    self._update_edit_tooltip(eedit, obj.name, ext_name)
+                    self._update_edit_tooltip(eedit, ext_track.name, ext_name)
                     eedit.textChanged.connect(
-                        lambda text, orig=obj.name, widget=eedit: self._on_external_name_edited(orig, text, widget)
+                        lambda text, suid=src.uid, orig=ext_track.name, widget=eedit: self._on_external_name_edited(
+                            suid, orig, text, widget
+                        )
                     )
-                    self._table_external_edit = eedit
+                    self._table_ext_edits[src.uid] = eedit
+                    if src.uid == self._active_ext_uid:
+                        self._table_external_edit = eedit
                     self.track_table.setCellWidget(row, 4, eedit)
+                else:
+                    assert isinstance(obj, ExternalSubtitle)
+                    esub = obj
+                    scheck = QTableWidgetItem()
+                    scheck.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable
+                    )
+                    scheck.setCheckState(Qt.CheckState.Checked if esub.keep else Qt.CheckState.Unchecked)
+                    scheck.setData(Qt.ItemDataRole.UserRole, ("ext_sub", esub.uid))
+                    self.track_table.setItem(row, 0, scheck)
+
+                    eff_lang = esub.lang_override or esub.track.language
+                    sub_key = language_key(eff_lang, eff_lang if "-" in eff_lang else "")
+                    stype_item = QTableWidgetItem("★ 新增外部字幕")
+                    stype_item.setForeground(QColor("#34C759"))
+                    sid_item = QTableWidgetItem(f"#{esub.track.track_id} · {esub.path.name}")
+                    sid_item.setToolTip(str(esub.path))
+                    scells = [
+                        (1, stype_item),
+                        (2, sid_item),
+                        (3, QTableWidgetItem(language_display(sub_key))),
+                        (5, QTableWidgetItem(esub.track.codec or "—")),
+                    ]
+                    for col, item in scells:
+                        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                        self.track_table.setItem(row, col, item)
+
+                    sedit = QLineEdit(esub.effective_name())
+                    sedit.setPlaceholderText("輸入合併後的字幕名稱（如：繁體中文）")
+                    self._update_edit_tooltip(sedit, esub.track.name, esub.effective_name())
+                    sedit.textChanged.connect(
+                        lambda text, uid=esub.uid, orig=esub.track.name, widget=sedit: self._on_ext_sub_name_edited(
+                            uid, orig, text, widget
+                        )
+                    )
+                    self.track_table.setCellWidget(row, 4, sedit)
+                    sync_combo = self._build_sub_sync_combo(
+                        esub.source_uid,
+                        lambda suid, uid=esub.uid: self._on_ext_sub_sync_changed(uid, suid),
+                    )
+                    self.track_table.setCellWidget(row, 6, sync_combo)
         finally:
             self.track_table.blockSignals(False)
             self._filling_table = False
@@ -1946,19 +3128,26 @@ class MainWindow(QMainWindow):
         self._refresh_track_summary()
         self._refresh_buttons()
 
-    def _on_external_name_edited(self, original: str, text: str, widget: QLineEdit) -> None:
-        self.external_name_override = text
+    def _on_external_name_edited(self, source_uid: int, original: str, text: str, widget: QLineEdit) -> None:
+        src = self._source_by_uid(source_uid)
+        if src is not None:
+            src.name_override = text
         self._update_edit_tooltip(widget, original, text)
-        if self.external_name_edit.text() != text:
-            self.external_name_edit.blockSignals(True)
-            self.external_name_edit.setText(text)
-            self.external_name_edit.blockSignals(False)
+        if source_uid == self._active_ext_uid:
+            self.external_name_override = text
+            if self.external_name_edit.text() != text:
+                self.external_name_edit.blockSignals(True)
+                self.external_name_edit.setText(text)
+                self.external_name_edit.blockSignals(False)
         self._refresh_track_summary()
         self._refresh_buttons()
 
     def _on_card_external_name_edited(self, text: str) -> None:
+        src = self._active_source()
+        if src is not None:
+            src.name_override = text
         self.external_name_override = text
-        ext = self._selected("external")
+        ext = src.selected_track() if src is not None else None
         orig = ext.name if ext is not None else ""
         if self._table_external_edit is not None and self._table_external_edit.text() != text:
             self._table_external_edit.blockSignals(True)
@@ -1969,10 +3158,14 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
 
     def _on_card_external_lang_changed(self) -> None:
-        self.external_lang_override = str(self.external_lang_combo.currentData() or "")
+        lang = str(self.external_lang_combo.currentData() or "")
+        src = self._active_source()
+        if src is not None:
+            src.lang_override = lang
+        self.external_lang_override = lang
         if self._table_external_row >= 0:
-            ext = self._selected("external")
-            eff_lang = self.external_lang_override or (ext.language if ext is not None else "")
+            ext = src.selected_track() if src is not None else None
+            eff_lang = lang or (ext.language if ext is not None else "")
             ext_key = language_key(eff_lang, eff_lang if "-" in eff_lang else "")
             lang_cell = self.track_table.item(self._table_external_row, 3)
             if lang_cell is not None:
@@ -1986,16 +3179,26 @@ class MainWindow(QMainWindow):
         tag = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(tag, tuple) or len(tag) != 2:
             return
-        origin, track_id = tag
+        origin, ident = tag
         checked = item.checkState() == Qt.CheckState.Checked
         movie_info = self.infos.get("movie")
         if origin == "movie" and movie_info is not None:
             for track in movie_info.all_tracks:
-                if track.id == track_id:
+                if track.id == ident:
                     track.keep = checked
                     break
         elif origin == "external":
-            self.external_keep = checked
+            src = self._source_by_uid(int(ident))
+            if src is not None:
+                src.keep = checked
+                if src.uid == self._active_ext_uid:
+                    self.external_keep = checked
+                self._refresh_external_list()
+        elif origin == "ext_sub":
+            for esub in self.external_subtitles:
+                if esub.uid == int(ident):
+                    esub.keep = checked
+                    break
         self._refresh_track_summary()
         self._refresh_buttons()
 
@@ -2013,13 +3216,10 @@ class MainWindow(QMainWindow):
         return changed
 
     def _changed_external_track_name(self) -> str | None:
-        ext_track = self._selected("external")
-        if ext_track is None or self.external_name_override is None:
+        src = self._active_source()
+        if src is None:
             return None
-        new_name = self.external_name_override.strip()
-        if new_name != (ext_track.name or "").strip():
-            return new_name
-        return None
+        return src.changed_name()
 
     def _refresh_track_summary(self) -> None:
         movie_info = self.infos.get("movie")
@@ -2033,16 +3233,22 @@ class MainWindow(QMainWindow):
         a_kept = sum(1 for t in all_t if t.type == "audio" and t.keep)
         s_total = sum(1 for t in all_t if t.type == "subtitles")
         s_kept = sum(1 for t in all_t if t.type == "subtitles" and t.keep)
+        ext_kept = self._kept_external_sources()
+        ext_sub_kept = [s for s in self.external_subtitles if s.keep]
         bits = []
         if v_total:
             bits.append(f"影片 {v_kept}/{v_total}")
         bits.append(f"原音軌 {a_kept}/{a_total}")
-        if self._selected("external") is not None and self.external_keep:
-            bits.append("+ 外部音軌 1")
+        if ext_kept:
+            bits.append(f"+ 外部音軌 {len(ext_kept)}")
         if s_total:
             bits.append(f"字幕 {s_kept}/{s_total}")
-        renamed_count = len(self._changed_movie_track_names()) + (
-            1 if (self._selected("external") is not None and self.external_keep and self._changed_external_track_name() is not None) else 0
+        if ext_sub_kept:
+            bits.append(f"+ 外部字幕 {len(ext_sub_kept)}")
+        renamed_count = (
+            len(self._changed_movie_track_names())
+            + sum(1 for s in ext_kept if s.changed_name() is not None)
+            + sum(1 for s in ext_sub_kept if s.changed_name() is not None)
         )
         if renamed_count:
             bits.append(f"已改名 {renamed_count} 軌")
@@ -2095,8 +3301,13 @@ class MainWindow(QMainWindow):
             return
         for track in movie_info.all_tracks:
             track.keep = True
-        if self._selected("external") is not None:
-            self.external_keep = True
+        for src in self.external_sources:
+            if not src.in_place:
+                src.keep = True
+        for esub in self.external_subtitles:
+            esub.keep = True
+        self._sync_legacy_external_attrs()
+        self._refresh_external_list()
         self._rebuild_track_table()
         self._refresh_buttons()
 
@@ -2104,15 +3315,14 @@ class MainWindow(QMainWindow):
         movie_info = self.infos.get("movie")
         if movie_info is not None:
             self.movie_track_edits = {t.id: t.name for t in movie_info.all_tracks}
-        ext = self._selected("external")
-        self.external_name_override = ext.name if ext is not None else None
-        self.external_lang_override = ""
-        self.external_name_edit.blockSignals(True)
-        self.external_name_edit.setText(ext.name if ext is not None else "")
-        self.external_name_edit.blockSignals(False)
-        self.external_lang_combo.blockSignals(True)
-        self.external_lang_combo.setCurrentIndex(0)
-        self.external_lang_combo.blockSignals(False)
+        for src in self.external_sources:
+            ext = src.selected_track()
+            src.name_override = ext.name if ext is not None else None
+            src.lang_override = ""
+        for esub in self.external_subtitles:
+            esub.name_override = esub.track.name
+            esub.lang_override = ""
+        self._sync_active_source_ui()
         self._rebuild_track_table()
         self._refresh_buttons()
 
@@ -2131,15 +3341,81 @@ class MainWindow(QMainWindow):
 
     # --- 外部音軌對齊 ---
 
-    def start_align(self) -> None:
+    def _alignable_sources(self) -> list[ExternalSource]:
+        """右側會被對齊的來源：外部來源全部，同檔內音軌只取有勾選的。"""
+        return [
+            s
+            for s in self.external_sources
+            if s.selected_track() is not None and (not s.in_place or s.realign_selected)
+        ]
+
+    def _start_queue(self, ready: list[ExternalSource]) -> None:
+        self._align_queue = [s.uid for s in ready[1:]]
+        first = ready[0]
+        self._active_ext_uid = first.uid
+        self._refresh_external_list()
+        self._sync_active_source_ui()
+        self._start_align_source(first)
+
+    def start_align_all(self) -> None:
+        """依序把右側全部外部來源，與同檔內勾選的音軌，對齊到左側參考音軌。"""
+        if self._running():
+            return
+        ready = self._alignable_sources()
+        if not ready:
+            if any(s.in_place for s in self.external_sources):
+                self.status_label.setText("請先勾選要重新對齊的同檔內音軌。")
+                self._append("請先在右側清單勾選要重新對齊的同檔內音軌。")
+            else:
+                self._append("請先放入 MKV 和外部音軌。")
+            return
+        in_place_count = sum(1 for s in ready if s.in_place)
+        self._in_place_run = in_place_count > 0
+        ref = self._selected("movie")
+        if self._in_place_run and ref is not None:
+            self._append(f"同檔內音軌對齊：以 {ref.label()} 為參考，重新對齊 {in_place_count} 條音軌。")
+        self._start_queue(ready)
+
+    def _report_in_place_summary(self) -> None:
+        """同檔內音軌全部對完後，彙整每條音軌的新對齊數據。"""
+        if not self._in_place_run:
+            return
+        self._in_place_run = False
+        lines: list[str] = []
+        ok = bad = 0
+        for src in self.external_sources:
+            if not (src.in_place and src.realign_selected):
+                continue
+            track = src.selected_track()
+            res = src.result
+            if track is None or res is None:
+                continue
+            if res.accepted:
+                ok += 1
+                ratio = "" if res.ratio_num == res.ratio_den else f"，速度比 {res.ratio_num}/{res.ratio_den}"
+                warn = "（⚠ 部分區段有剪輯差異，請抽查）" if res.cut_mismatch else ""
+                lines.append(f"  #{track.track_id}：延遲 {res.delay_ms:+d} ms{ratio}{warn}")
+            else:
+                bad += 1
+                lines.append(f"  #{track.track_id}：沒有穩定重合，未套用")
+        if not lines:
+            return
+        self._append("同檔內音軌對齊結果（已覆蓋各音軌的對齊數據）：\n" + "\n".join(lines))
+        msg = f"同檔內音軌對齊完成：{ok} 條成功"
+        if bad:
+            msg += f"、{bad} 條未通過（請取消勾選，或在上方手動微調後套用）"
+        self.status_label.setText(msg + "。")
+
+    def _start_align_source(self, src: ExternalSource) -> None:
         movie = self.paths.get("movie")
-        external = self.paths.get("external")
         movie_track = self._selected("movie")
-        external_track = self._selected("external")
         movie_info = self.infos.get("movie")
-        external_info = self.infos.get("external")
-        if movie is None or external is None or movie_track is None or external_track is None:
+        external = src.path
+        external_track = src.selected_track()
+        external_info = src.info
+        if movie is None or external_track is None or movie_track is None:
             self._append("請先放入 MKV 和外部音軌。")
+            self._align_queue.clear()
             return
         if not probe_tool(self.ffmpeg):
             QMessageBox.warning(
@@ -2147,19 +3423,28 @@ class MainWindow(QMainWindow):
                 "找不到 ffmpeg",
                 f"找不到可用的 ffmpeg：{self.ffmpeg}\n請點右上角「設定（執行檔路徑）」指定 ffmpeg.exe。",
             )
+            self._align_queue.clear()
             return
         start_mkv, start_ext, length = self.sample_span()
         hard = self.hard_align_check.isChecked()
         if not hard and length < 8:
             self.status_label.setText("比對區間至少要 8 秒。")
             self._append("比對區間至少要 8 秒。請填分鐘和秒，或按 1／5／10／30／60 分。")
+            self._align_queue.clear()
             return
         short = self._sample_too_short(start_mkv, start_ext, movie_info, external_info)
         if short:
             self.status_label.setText(short)
             self._append(short)
+            self._align_queue.clear()
             return
-        self._clear_result()
+        src.result = None
+        src.auto_result = None
+        self._aligning_ext_uid = src.uid
+        self._active_ext_uid = src.uid
+        self._refresh_external_list()
+        self._sync_active_source_ui()
+        self._append(f"=== 對齊來源：{external.name} ({external_track.label()}) ===")
         self._append("依低頻、高頻音效、瞬態和立體聲側邊對齊。口白頻段只作參考。")
         if hard:
             self._append("艱困比對：從起點比到音軌結尾。解碼整段會比較久，也比較吃記憶體。")
@@ -2189,6 +3474,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def stop_work(self) -> None:
+        self._align_queue.clear()
         if self.align_worker is not None and self.align_worker.isRunning():
             self.align_worker.cancel()
             self.status_label.setText("正在停止…")
@@ -2205,9 +3491,35 @@ class MainWindow(QMainWindow):
         if log_it:
             self._append(message)
 
+    def _advance_align_queue(self) -> None:
+        while self._align_queue:
+            next_uid = self._align_queue.pop(0)
+            nxt = self._source_by_uid(next_uid)
+            if nxt is not None and nxt.selected_track() is not None:
+                self._start_align_source(nxt)
+                return
+
     def _on_aligned(self, result: object) -> None:
+        target_uid = self._aligning_ext_uid
+        self._aligning_ext_uid = None
         if isinstance(result, AlignResult):
-            self.show_result(result)
+            src = self._source_by_uid(target_uid)
+            if src is not None:
+                src.auto_result = result
+                src.result = result
+                if src.in_place:
+                    # 重新對齊＝覆蓋：原音軌改用這次的新數據，並放棄先前手動指定的其他來源數據
+                    src.sync_source_uid = None
+                    in_track = src.selected_track()
+                    if in_track is not None and src.realign_selected:
+                        self.movie_track_sync_source[in_track.track_id] = src.uid
+                if self._active_ext_uid == src.uid:
+                    self.show_result(result)
+                else:
+                    self._refresh_external_list()
+                    self._rebuild_track_table()
+            else:
+                self.show_result(result)
             for note in result.notes:
                 self._append(note)
             if result.checkpoints:
@@ -2218,15 +3530,21 @@ class MainWindow(QMainWindow):
                 self._append(formula_text(result.offset, result.ratio))
                 self._append(f"--sync {result.sync}")
         self.progress.setValue(100 if isinstance(result, AlignResult) and result.accepted else self.progress.value())
-        self._refresh_buttons()
+        if self._align_queue:
+            self._advance_align_queue()
+        else:
+            self._refresh_buttons()
+            self._report_in_place_summary()
 
     def _on_align_failed(self, message: str) -> None:
+        self._aligning_ext_uid = None
+        self._in_place_run = False
+        self._align_queue.clear()
         self.status_label.setText(message)
         self._append(message)
         self._refresh_buttons()
 
-    def show_result(self, result: AlignResult) -> None:
-        self._auto_result = result
+    def _sync_manual_spins(self, result: AlignResult) -> None:
         self._syncing_manual = True
         try:
             self.manual_delay_spin.blockSignals(True)
@@ -2237,10 +3555,28 @@ class MainWindow(QMainWindow):
             self.manual_delay_spin.blockSignals(False)
             self.manual_ratio_spin.blockSignals(False)
             self._syncing_manual = False
+
+    def show_result(self, result: AlignResult) -> None:
+        src = self._active_source()
+        if src is not None:
+            src.auto_result = result
+            src.result = result
+        self._auto_result = result
+        self._sync_manual_spins(result)
+        self._refresh_external_list()
         self._render_result(result, scroll_to_ext=True)
 
-    def _render_result(self, result: AlignResult, *, scroll_to_ext: bool = False) -> None:
+    def _render_result(
+        self,
+        result: AlignResult,
+        *,
+        scroll_to_ext: bool = False,
+        rebuild_table: bool = True,
+    ) -> None:
         self.result = result
+        src = self._active_source()
+        if src is not None:
+            src.result = result
         tag = " [手動微調]" if result.manual_adjusted else ""
         self.offset_value.setText(offset_text(result.offset) + tag)
         self.ratio_value.setText(ratio_text(result.ratio, result.ratio_num, result.ratio_den) + tag)
@@ -2294,7 +3630,9 @@ class MainWindow(QMainWindow):
                 f"沒有把握（{reason}）。這組數字只是目前最好的候選；若確認要用可按「套用手動值」或直接微調。"
             )
             self.status_label.setText("沒有穩定重合。")
-        self._rebuild_track_table()
+        self._refresh_external_list()
+        if rebuild_table:
+            self._rebuild_track_table()
         if scroll_to_ext and result.accepted and self._table_external_row >= 0:
             ext_item = self.track_table.item(self._table_external_row, 1)
             if ext_item is not None:
@@ -2323,23 +3661,29 @@ class MainWindow(QMainWindow):
     def apply_current_manual_values(self) -> None:
         if self._running():
             return
-        ext_track = self._selected("external")
+        src = self._active_source()
+        ext_track = src.selected_track() if src is not None else None
         track_id = ext_track.track_id if ext_track is not None else 0
         offset = self.manual_delay_spin.value() / 1000.0
         ratio = self.manual_ratio_spin.value()
+        base_auto = src.auto_result if src is not None else self._auto_result
         try:
-            tuned = apply_manual_tuning(self._auto_result, offset, ratio, track_id, is_manual=True)
+            tuned = apply_manual_tuning(base_auto, offset, ratio, track_id, is_manual=True)
         except AlignError as exc:
             self.warning_label.setText(str(exc))
             return
+        if src is not None:
+            src.result = tuned
         self._render_result(tuned)
 
     def reset_manual_tuning(self) -> None:
-        if self._auto_result is None or self._running():
+        src = self._active_source()
+        base_auto = src.auto_result if src is not None else self._auto_result
+        if base_auto is None or self._running():
             return
-        self.show_result(self._auto_result)
+        self.show_result(base_auto)
 
-    def _clear_result(self) -> None:
+    def _clear_result_display_only(self) -> None:
         self.result = None
         self._auto_result = None
         self._syncing_manual = True
@@ -2365,6 +3709,14 @@ class MainWindow(QMainWindow):
         self.sync_edit.clear()
         self.warning_label.setText("")
         self.progress.setValue(0)
+
+    def _clear_result(self) -> None:
+        src = self._active_source()
+        if src is not None:
+            src.result = None
+            src.auto_result = None
+        self._clear_result_display_only()
+        self._refresh_external_list()
         self._refresh_buttons()
 
     def copy_sync(self) -> None:
@@ -2375,6 +3727,41 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("已複製 mkvmerge 參數", 3000)
 
     # --- 重新組合與另存 MKV ---
+
+    def _kept_external_sources(self) -> list[ExternalSource]:
+        return [s for s in self.external_sources if (not s.in_place) and s.keep and s.selected_track() is not None]
+
+    def _kept_external_subtitles(self) -> list[ExternalSubtitle]:
+        return [s for s in self.external_subtitles if s.keep]
+
+    def _resolve_subtitle_sync(self, source_uid: int | None) -> tuple[float, float, str] | None:
+        """回傳 (offset, ratio, label)。若 source_uid 指向尚未對齊通過的來源則回傳 None。"""
+        if source_uid is None:
+            return 0.0, 1.0, ""
+        src = self._source_by_uid(source_uid)
+        if src is None:
+            return 0.0, 1.0, ""
+        if src.result is None or not src.result.accepted:
+            return None
+        num = self._source_number(src.uid)
+        return (
+            src.result.offset,
+            src.result.ratio,
+            f"套用 來源 #{num} · {self._source_display_title(src)} ({src.result.delay_ms:+d}ms, {src.result.ratio_num}/{src.result.ratio_den})",
+        )
+
+    def _resolve_external_audio_sync(self, src: ExternalSource) -> tuple[float, float, AlignResult | None] | None:
+        """回傳外部音軌要使用的 (offset, ratio, piecewise_result_or_none)。尚未對齊則回傳 None。"""
+        if src.sync_source_uid == -1:
+            return 0.0, 1.0, None
+        if src.sync_source_uid is not None:
+            donor = self._source_by_uid(src.sync_source_uid)
+            if donor is None or donor.result is None or not donor.result.accepted:
+                return None
+            return donor.result.offset, donor.result.ratio, donor.result
+        if src.result is None or not src.result.accepted:
+            return None
+        return src.result.offset, src.result.ratio, src.result
 
     def _can_save(self) -> bool:
         if self._running():
@@ -2388,14 +3775,30 @@ class MainWindow(QMainWindow):
         except AlignError:
             return False
 
-        has_ext_file = self.paths.get("external") is not None
-        include_ext = has_ext_file and self.external_keep
-        if include_ext:
-            if self.result is None or not self.result.accepted or self._selected("external") is None:
+        kept_ext = self._kept_external_sources()
+        kept_esubs = self._kept_external_subtitles()
+
+        for src in kept_ext:
+            if self._resolve_external_audio_sync(src) is None:
                 return False
+
+        for esub in kept_esubs:
+            if esub.source_uid is not None and self._resolve_subtitle_sync(esub.source_uid) is None:
+                return False
+
+        synced_movie_tracks = False
+        for track in movie_info.all_tracks:
+            if track.type in {"audio", "subtitles"} and track.keep:
+                suid = self.movie_track_sync_source.get(track.id)
+                if suid is not None:
+                    if self._resolve_subtitle_sync(suid) is None:
+                        return False
+                    synced_movie_tracks = True
+
+        if kept_ext or kept_esubs or synced_movie_tracks:
             return True
 
-        # 未加入外部音軌：純單檔挑軌／改名模式
+        # 未加入任何外部音軌或外部字幕：純單檔挑軌／改名模式
         kept_any = any(t.keep for t in movie_info.all_tracks)
         if not kept_any:
             return False
@@ -2417,10 +3820,8 @@ class MainWindow(QMainWindow):
         movie_info = self.infos.get("movie")
         assert movie is not None and movie_info is not None
 
-        include_ext = self.paths.get("external") is not None and self.external_keep
-        external = self.paths.get("external") if include_ext else None
-        ext_track = self._selected("external") if include_ext else None
-        result = self.result
+        kept_ext = self._kept_external_sources()
+        kept_esubs = self._kept_external_subtitles()
 
         try:
             suffix = validate_suffix(self.suffix_edit.text())
@@ -2429,53 +3830,105 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "MKV 音軌對齊 & 軌道挑選", str(exc))
             return
 
+        esub_dialog_items: list[tuple[ExternalSubtitle, str]] = []
+        for esub in kept_esubs:
+            resolved = self._resolve_subtitle_sync(esub.source_uid)
+            label = resolved[2] if resolved is not None else ""
+            esub_dialog_items.append((esub, label))
+
+        movie_sub_sync_labels: dict[int, str] = {}
+        movie_track_syncs: dict[int, tuple[float, float]] = {}
+        for track in movie_info.all_tracks:
+            if track.type in {"audio", "subtitles"} and track.keep:
+                suid = self.movie_track_sync_source.get(track.id)
+                if suid is not None:
+                    resolved = self._resolve_subtitle_sync(suid)
+                    if resolved is not None:
+                        movie_track_syncs[track.id] = (resolved[0], resolved[1])
+                        movie_sub_sync_labels[track.id] = resolved[2]
+
         dialog = MuxDialog(
             output,
             movie_info,
-            ext_track if include_ext else None,
+            None,
             self,
             movie_edits=self.movie_track_edits,
-            external_name=self.external_name_override if include_ext else None,
-            external_language=self.external_lang_override if include_ext else "",
-            sync_text=f"--sync {result.sync}" if (include_ext and result is not None) else "",
+            external_sources=kept_ext,
+            external_subtitles=esub_dialog_items,
+            movie_sub_sync_labels=movie_sub_sync_labels,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        # 將對話框內的最新名稱與外部音軌語系同步回主畫面
+        # 將對話框內的最新名稱與語系同步回主畫面
         for tid, text in dialog.all_movie_edits().items():
             self.movie_track_edits[tid] = text
-        if include_ext:
-            raw_ext = dialog.raw_external_edit()
-            if raw_ext is not None:
-                self.external_name_override = raw_ext
-                self.external_name_edit.blockSignals(True)
-                self.external_name_edit.setText(raw_ext)
-                self.external_name_edit.blockSignals(False)
-            chosen_lang = dialog.external_language()
-            self.external_lang_override = chosen_lang
-            lang_idx = next(
-                (i for i, (code, _) in enumerate(_EXTERNAL_LANG_CHOICES) if code == chosen_lang),
-                0,
-            )
-            self.external_lang_combo.blockSignals(True)
-            self.external_lang_combo.setCurrentIndex(lang_idx)
-            self.external_lang_combo.blockSignals(False)
+        ext_edit_map: dict[int, tuple[str | None, str | None]] = {}
+        for uid, raw_text, changed_name, lang in dialog.external_results():
+            src = self._source_by_uid(uid)
+            if src is not None:
+                src.name_override = raw_text
+                src.lang_override = lang
+            ext_edit_map[uid] = (changed_name, lang or None)
+        sub_edit_map: dict[int, tuple[str | None, str | None]] = {}
+        for uid, raw_text, changed_name, lang in dialog.subtitle_results():
+            for esub in self.external_subtitles:
+                if esub.uid == uid:
+                    esub.name_override = raw_text
+                    esub.lang_override = lang
+                    break
+            sub_edit_map[uid] = (changed_name, lang or None)
+        self._sync_active_source_ui()
         self._rebuild_track_table()
 
+        extra_externals: list[MuxExternalInput] = []
+        piecewise_sources: list[tuple[int, ExternalSource, AlignResult]] = []
+        for idx_s, src in enumerate(kept_ext):
+            ext_track = src.selected_track()
+            resolved_ext = self._resolve_external_audio_sync(src)
+            assert ext_track is not None and resolved_ext is not None
+            ext_offset, ext_ratio, eff_res = resolved_ext
+            changed_name, chosen_lang = ext_edit_map.get(src.uid, (src.changed_name(), src.lang_override or None))
+            extra_externals.append(
+                MuxExternalInput(
+                    path=src.path,
+                    track_id=ext_track.track_id,
+                    offset=ext_offset,
+                    ratio=ext_ratio,
+                    track_name=changed_name,
+                    language=chosen_lang,
+                )
+            )
+            if eff_res is not None and eff_res.piecewise and len(eff_res.segments) >= 2 and not eff_res.manual_adjusted:
+                piecewise_sources.append((idx_s, src, eff_res))
+
+        extra_subtitles: list[MuxSubtitleInput] = []
+        for esub in kept_esubs:
+            resolved = self._resolve_subtitle_sync(esub.source_uid)
+            sub_offset, sub_ratio = (resolved[0], resolved[1]) if resolved is not None else (0.0, 1.0)
+            changed_name, chosen_lang = sub_edit_map.get(esub.uid, (esub.changed_name(), esub.lang_override or None))
+            extra_subtitles.append(
+                MuxSubtitleInput(
+                    path=esub.path,
+                    track_id=esub.track.track_id,
+                    offset=sub_offset,
+                    ratio=sub_ratio,
+                    track_name=changed_name,
+                    language=chosen_lang,
+                )
+            )
+
+        movie_names = dialog.movie_track_names()
         try:
             command = build_mux_command(
                 self.mkvmerge,
                 movie,
-                external,
-                ext_track.track_id if ext_track is not None else None,
-                result.offset if (include_ext and result is not None) else 0.0,
-                result.ratio if (include_ext and result is not None) else 1.0,
-                output,
-                movie_track_names=dialog.movie_track_names(),
-                external_track_name=dialog.external_track_name() if include_ext else None,
+                output=output,
+                movie_track_names=movie_names,
                 movie_tracks=movie_info.all_tracks,
-                external_language=(dialog.external_language() or None) if include_ext else None,
+                extra_externals=extra_externals,
+                extra_subtitles=extra_subtitles,
+                movie_track_syncs=movie_track_syncs or None,
             )
         except AlignError as exc:
             QMessageBox.warning(self, "MKV 音軌對齊 & 軌道挑選", str(exc))
@@ -2483,49 +3936,58 @@ class MainWindow(QMainWindow):
 
         self.settings.setValue("suffix", suffix)
         prepare = None
-        if (
-            include_ext
-            and result is not None
-            and result.piecewise
-            and len(result.segments) >= 2
-            and external is not None
-            and ext_track is not None
-        ):
-            segments = list(result.segments)
-            source = external
-            source_track = ext_track.track_id
-            names = dialog.movie_track_names()
-            ext_name = dialog.external_track_name()
-            ext_lang = dialog.external_language() or None
+        if piecewise_sources:
             movie_tracks = movie_info.all_tracks
+            base_externals = list(extra_externals)
+            base_subs = list(extra_subtitles)
+            base_movie_syncs = dict(movie_track_syncs)
+            pw_plan = [
+                (
+                    idx_s,
+                    src.path,
+                    src.selected_track().track_id,  # type: ignore[union-attr]
+                    list(eff_res.segments),
+                )
+                for idx_s, src, eff_res in piecewise_sources
+            ]
 
             def prepare(work: str, cancel: threading.Event, log) -> list[str]:
-                log("正在依共同音效錨點寫入分段時間戳…")
-                aligned = render_aligned_external(
-                    self.mkvmerge,
-                    source,
-                    source_track,
-                    segments,
-                    Path(work),
-                    cancel=cancel,
-                )
+                patched = list(base_externals)
+                for idx_s, src_path, src_tid, segs in pw_plan:
+                    log(f"正在依共同音效錨點寫入分段時間戳：{src_path.name}…")
+                    sub_dir = Path(work) / f"seg_{idx_s}"
+                    aligned = render_aligned_external(
+                        self.mkvmerge,
+                        src_path,
+                        src_tid,
+                        segs,
+                        sub_dir,
+                        cancel=cancel,
+                    )
+                    old = patched[idx_s]
+                    patched[idx_s] = MuxExternalInput(
+                        path=aligned,
+                        track_id=0,
+                        offset=0.0,
+                        ratio=1.0,
+                        track_name=old.track_name,
+                        language=old.language,
+                    )
                 built = build_mux_command(
                     self.mkvmerge,
                     movie,
-                    aligned,
-                    0,
-                    0.0,
-                    1.0,
-                    output,
-                    movie_track_names=names,
-                    external_track_name=ext_name,
+                    output=output,
+                    movie_track_names=movie_names,
                     movie_tracks=movie_tracks,
-                    external_language=ext_lang,
+                    extra_externals=patched,
+                    extra_subtitles=base_subs,
+                    movie_track_syncs=base_movie_syncs or None,
                 )
                 log(quote_command(built))
                 return built
 
-            self._append(segment_summary_text(result))
+            for _idx_s, _src, eff_res in piecewise_sources:
+                self._append(segment_summary_text(eff_res))
         else:
             self._append(quote_command(command))
         worker = MuxWorker(command, output, prepare)
@@ -2541,9 +4003,10 @@ class MainWindow(QMainWindow):
     def _can_save_audio(self) -> bool:
         if self._running():
             return False
-        if self.paths.get("external") is None or self._selected("external") is None:
+        src = self._active_source()
+        if src is None or src.selected_track() is None:
             return False
-        if self.result is None or not self.result.accepted:
+        if src.result is None or not src.result.accepted:
             return False
         try:
             validate_suffix(self.suffix_edit.text())
@@ -2561,11 +4024,13 @@ class MainWindow(QMainWindow):
                 f"找不到可用的 ffmpeg：{self.ffmpeg}\n請點右上角「設定（執行檔路徑）」指定 ffmpeg.exe。",
             )
             return
-        external = self.paths.get("external")
-        ext_track = self._selected("external")
-        ext_info = self.infos.get("external")
-        result = self.result
-        assert external is not None and ext_track is not None and result is not None
+        src = self._active_source()
+        assert src is not None
+        external = src.path
+        ext_track = src.selected_track()
+        ext_info = src.info
+        result = src.result
+        assert ext_track is not None and result is not None
         try:
             suffix = validate_suffix(self.suffix_edit.text())
             output = build_audio_output_path(external, ext_track, suffix)
@@ -2574,8 +4039,9 @@ class MainWindow(QMainWindow):
             return
 
         msg = (
-            f"將外部音軌按 MKV 對齊後的時間重新輸出成原音軌格式（{output.suffix}）：\n"
+            f"將音軌來源按 MKV 對齊後的時間重新輸出成原音軌格式（{output.suffix}）：\n"
             f"{output}\n\n"
+            f"• 來源：{external.name}（{ext_track.label()}）\n"
             f"• 時間偏移：{offset_text(result.offset)}\n"
             f"• 速度比：{ratio_text(result.ratio, result.ratio_num, result.ratio_den)}\n"
             f"原始檔案不會被修改，確定要開始輸出嗎？"
@@ -2636,15 +4102,26 @@ class MainWindow(QMainWindow):
             return
         running = self._running()
         has_movie = self.infos.get("movie") is not None
-        ready = (
-            self._selected("movie") is not None
-            and self._selected("external") is not None
-            and not running
-        )
-        self.start_button.setEnabled(ready)
+        movie_has_audio = self._selected("movie") is not None
+        movie_info = self.infos.get("movie")
+        movie_audio_count = len(movie_info.tracks) if movie_info is not None else 0
+        alignable_count = len(self._alignable_sources())
+        self.start_button.setEnabled(movie_has_audio and alignable_count >= 1 and not running)
+        self.start_button.setText(f"對齊（{alignable_count}）" if alignable_count else "對齊")
+        self._refresh_reference_label()
         self.stop_button.setEnabled(running)
+        if hasattr(self, "add_external_button"):
+            self.add_external_button.setEnabled(not running)
+        if hasattr(self, "add_movie_as_source_button"):
+            self.add_movie_as_source_button.setEnabled(movie_has_audio and not running)
+        if hasattr(self, "same_file_realign_check"):
+            self.same_file_realign_check.setEnabled(movie_audio_count >= 2 and not running)
+        if hasattr(self, "add_subtitle_button"):
+            self.add_subtitle_button.setEnabled(not running)
+        if hasattr(self, "remove_external_button"):
+            self.remove_external_button.setEnabled(self._active_source() is not None and not running)
         if self.clear_external_button is not None:
-            self.clear_external_button.setEnabled(self.paths.get("external") is not None and not running)
+            self.clear_external_button.setEnabled((bool(self.external_sources) or bool(self.external_subtitles)) and not running)
         for btn in (
             self.preset_ja_zh_btn,
             self.preset_drop_west_btn,
@@ -2655,7 +4132,10 @@ class MainWindow(QMainWindow):
         ):
             btn.setEnabled(has_movie and not running)
         self.reveal_output_btn.setEnabled(self.last_output is not None and self.last_output.exists())
-        can_manual = (self._selected("external") is not None or self.result is not None) and not running
+        src = self._active_source()
+        cur_auto = src.auto_result if src is not None else self._auto_result
+        cur_res = src.result if src is not None else self.result
+        can_manual = (self._selected("external") is not None or cur_res is not None) and not running
         self.manual_delay_spin.setEnabled(can_manual)
         self.manual_ratio_spin.setEnabled(can_manual)
         self.manual_ratio_preset.setEnabled(can_manual)
@@ -2663,10 +4143,14 @@ class MainWindow(QMainWindow):
         for nbtn in self._manual_nudge_btns:
             nbtn.setEnabled(can_manual)
         self.reset_manual_btn.setEnabled(
-            can_manual and self._auto_result is not None and self.result is not None and self.result.manual_adjusted
+            can_manual and cur_auto is not None and cur_res is not None and cur_res.manual_adjusted
         )
-        if self.paths.get("external") is not None and self.external_keep:
-            self.save_button.setText("加入外部音軌並另存 MKV")
+        kept_ext = self._kept_external_sources()
+        kept_esubs = self._kept_external_subtitles()
+        if len(kept_ext) > 1:
+            self.save_button.setText(f"合併 {len(kept_ext)} 條音軌並另存 MKV")
+        elif kept_ext or kept_esubs:
+            self.save_button.setText("加入外部軌道並另存 MKV")
         else:
             self.save_button.setText("重新組合並另存 MKV")
         self.save_audio_button.setEnabled(self._can_save_audio())

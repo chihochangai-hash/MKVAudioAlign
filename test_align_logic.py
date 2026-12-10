@@ -913,6 +913,129 @@ class ToolTests(unittest.TestCase):
         run_ffmpeg_export(cmd_trim)
         self.assertTrue(out_trim.exists() and out_trim.stat().st_size > 0)
 
+    def test_mux_multiple_externals_same_mkv_realign_and_synced_subtitles(self) -> None:
+        movie_path = self.root / "target.mkv"
+        other_mkv = self.root / "other.mkv"
+        movie_srt = self.root / "movie_sub.srt"
+        ext_srt = self.root / "ext_sub.srt"
+        movie_srt.write_text("1\n00:00:10,000 --> 00:00:12,000\n原字幕\n", encoding="utf-8")
+        ext_srt.write_text("1\n00:00:10,000 --> 00:00:12,000\n外部字幕\n", encoding="utf-8")
+        _run([
+            self.ffmpeg, "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20:sample_rate=48000",
+            "-f", "lavfi", "-i", "sine=frequency=550:duration=20:sample_rate=48000",
+            "-i", str(movie_srt),
+            "-map", "0:a", "-map", "1:a", "-map", "2:s",
+            "-c:a", "pcm_s16le", "-c:s", "srt",
+            "-metadata:s:a:0", "language=jpn",
+            "-metadata:s:a:1", "language=chi",
+            "-metadata:s:s:0", "language=chi",
+            str(movie_path),
+        ])
+        _run([
+            self.ffmpeg, "-y",
+            "-f", "lavfi", "-i", "sine=frequency=660:duration=20:sample_rate=48000",
+            "-c:a", "pcm_s16le",
+            "-metadata:s:a:0", "language=yue",
+            str(other_mkv),
+        ])
+        movie_info = identify_media(self.mkvmerge, movie_path)
+        other_info = identify_media(self.mkvmerge, other_mkv)
+        sub_info = identify_media(self.mkvmerge, ext_srt)
+
+        # 取消原 MKV 第 2 條音軌（#1），改用「同 MKV 重對齊」方式拉回並套用 -0.5s，同時再合併 other.mkv 音軌 (+1.5s, 25/24)
+        # 並將外部 ext_sub.srt 套用 +1.5s, 25/24 一起合併，原 MKV 字幕也套用 -0.5s
+        old_chi_tid = movie_info.tracks[1].track_id
+        for t in movie_info.all_tracks:
+            if t.id == old_chi_tid:
+                t.keep = False
+        orig_sub_tid = movie_info.subtitles[0].track_id
+        out = build_output_path(movie_path, "_multi")
+        cmd = build_mux_command(
+            self.mkvmerge,
+            movie_path,
+            output=out,
+            movie_track_names={movie_info.tracks[0].track_id: "日語原音", orig_sub_tid: "原字幕微調"},
+            movie_tracks=movie_info.all_tracks,
+            extra_externals=[
+                align_logic.MuxExternalInput(
+                    path=other_mkv,
+                    track_id=other_info.tracks[0].track_id,
+                    offset=1.5,
+                    ratio=25 / 24,
+                    track_name="粵語配音",
+                    language="yue",
+                ),
+                align_logic.MuxExternalInput(
+                    path=movie_path,
+                    track_id=old_chi_tid,
+                    offset=-0.5,
+                    ratio=1.0,
+                    track_name="國語重對齊",
+                    language="zh-Hant",
+                ),
+            ],
+            extra_subtitles=[
+                align_logic.MuxSubtitleInput(
+                    path=ext_srt,
+                    track_id=sub_info.subtitles[0].track_id,
+                    offset=1.5,
+                    ratio=25 / 24,
+                    track_name="繁體中文對齊",
+                    language="zh-Hant",
+                ),
+            ],
+            movie_track_syncs={orig_sub_tid: (-0.5, 1.0)},
+        )
+        align_logic.run_mkvmerge(cmd)
+        merged = identify_media(self.mkvmerge, out)
+        self.assertEqual([t.name for t in merged.tracks], ["日語原音", "粵語配音", "國語重對齊"])
+        self.assertEqual([s.name for s in merged.subtitles], ["原字幕微調", "繁體中文對齊"])
+        self.assertEqual([t.type for t in merged.all_tracks], ["audio", "audio", "audio", "subtitles", "subtitles"])
+
+        # 用 mkvextract 抽出兩條字幕，驗證時間戳真的依照 offset & ratio 改變
+        extract = align_logic.find_mkvextract(self.mkvmerge)
+        ex_orig = self.root / "ex_orig.srt"
+        ex_ext = self.root / "ex_ext.srt"
+        _run([
+            extract, str(out), "tracks",
+            f"{merged.subtitles[0].track_id}:{ex_orig}",
+            f"{merged.subtitles[1].track_id}:{ex_ext}",
+        ])
+        # 原字幕 10.000s - 0.500s = 9.500s（允許 1ms 量化）
+        orig_txt = ex_orig.read_text(encoding="utf-8")
+        self.assertTrue("00:00:09,499" in orig_txt or "00:00:09,500" in orig_txt, msg=orig_txt)
+        # 外部字幕 10.000s * (25/24) + 1.500s = 11.916667s -> 00:00:11,917 (或 916)
+        ext_txt = ex_ext.read_text(encoding="utf-8")
+        self.assertTrue("00:00:11,916" in ext_txt or "00:00:11,917" in ext_txt, msg=ext_txt)
+
+
+class FitCheckpointTests(unittest.TestCase):
+    def test_cut_prefers_standard_ratio_over_cut_induced_stretch(self) -> None:
+        """片中有剪輯時，頭+尾也能連成一條斜線；應優先採用速度比 1.0 的中+尾，而不是 1.035 的離譜速度比。"""
+        head = align_logic.CheckpointResult("頭段", 32.0, 32.0 - 1.7, 0.96)
+        mid = align_logic.CheckpointResult("中段", 120.0, 120.0 + 4.3, 0.96)
+        tail = align_logic.CheckpointResult("尾段", 202.0, 202.0 + 4.3, 0.97)
+        fitted = align_logic._fit_checkpoints([head, mid, tail])
+        assert fitted is not None
+        offset, ratio, _mask, _drift, cut = fitted
+        self.assertAlmostEqual(ratio, 1.0, places=6)
+        self.assertAlmostEqual(offset, 4.3, places=3)
+        self.assertTrue(cut)
+        self.assertFalse(head.inlier)
+        self.assertTrue(mid.inlier and tail.inlier)
+
+    def test_real_speed_change_still_fits_all_points(self) -> None:
+        ratio = 25 / 24
+        pts = [
+            align_logic.CheckpointResult(label, t, -1.706 + ratio * t, 0.9)
+            for label, t in (("頭段", 31.0), ("中段", 116.0), ("尾段", 196.0))
+        ]
+        fitted = align_logic._fit_checkpoints(pts)
+        assert fitted is not None
+        self.assertAlmostEqual(fitted[1], ratio, places=6)
+        self.assertTrue(all(p.inlier for p in pts))
+
 
 class TrackLabelTests(unittest.TestCase):
     def test_label_uses_chinese_language(self) -> None:

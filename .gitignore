@@ -5,3 +5,5 @@ dist/
 *.bak
 .venv/
 venv/
+_backup_*/
+*.bak_v*

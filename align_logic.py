@@ -62,6 +62,7 @@ AUDIO_EXT = {
     ".mka", ".wav", ".flac", ".mp3", ".aac", ".m4a", ".ac3", ".eac3", ".ec3",
     ".dts", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mp2", ".thd", ".truehd", ".m4b",
 }
+SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".sup", ".sub", ".idx", ".vtt", ".mks"}
 
 # 口白帶權重是 0：只報告，不拿來決定 offset。
 BASE_WEIGHTS = {
@@ -339,6 +340,28 @@ class DropAssignment:
     movie: Path | None = None
     external: Path | None = None
     ignored: list[Path] = field(default_factory=list)
+
+
+@dataclass
+class MuxExternalInput:
+    path: Path
+    track_id: int
+    offset: float = 0.0
+    ratio: float = 1.0
+    track_name: str | None = None
+    language: str | None = None
+
+
+@dataclass
+class MuxSubtitleInput:
+    """額外合併進目標 MKV 的字幕軌（可來自其他 MKV 或獨立字幕檔），支援套用對齊偏移與速度比。"""
+
+    path: Path
+    track_id: int
+    offset: float = 0.0
+    ratio: float = 1.0
+    track_name: str | None = None
+    language: str | None = None
 
 
 @dataclass
@@ -719,6 +742,19 @@ def assign_dropped_files(paths, target: str = "auto") -> DropAssignment:
         else:
             ignored.append(path)
     return DropAssignment(movie, external, ignored)
+
+
+def collect_external_paths(paths) -> tuple[list[Path], list[Path]]:
+    """收集拖進右側音軌來源區的多個檔案（支援 MKV 與各類音訊）。"""
+    valid: list[Path] = []
+    ignored: list[Path] = []
+    for raw in paths:
+        path = Path(raw)
+        if path.is_file():
+            valid.append(path)
+        else:
+            ignored.append(path)
+    return valid, ignored
 
 
 def plan_windows(
@@ -2029,6 +2065,10 @@ def _measure_checkpoint_pcm(
     return CheckpointResult(label=label, ext_time=float(ext_mid), mkv_time=float(mkv_mid), score=float(score))
 
 
+def _near_standard_ratio(ratio: float, tol: float = 0.0006) -> bool:
+    return any(abs(float(ratio) - value) <= tol for value, _n, _d in _STANDARD_FILM_FRACTIONS)
+
+
 def _fit_checkpoints(
     points: list[CheckpointResult],
     inlier_tol_s: float = 0.120,
@@ -2061,8 +2101,11 @@ def _fit_checkpoints(
                 continue
             w_sum = float(np.sum(ws[mask]))
             mse = float(np.sum(ws[mask] * (res[mask] ** 2))) / max(w_sum, 1e-9)
-            if w_sum > best_weight_sum + 1e-6 or (abs(w_sum - best_weight_sum) <= 1e-6 and mse < best_err):
-                best_weight_sum = w_sum
+            # 兩組點都只有兩個吻合時（例如片中有剪輯：頭+尾連成一條斜線、中+尾連成另一條），
+            # 優先選速度比貼近常見影視幀率比（1、25/24、24/25…）的那一組，避免被剪輯點誘導出離譜的速度比。
+            w_score = w_sum + (0.5 * float(np.mean(ws)) if _near_standard_ratio(slope) else 0.0)
+            if w_score > best_weight_sum + 1e-6 or (abs(w_score - best_weight_sum) <= 1e-6 and mse < best_err):
+                best_weight_sum = w_score
                 best_err = mse
                 best_mask = mask
 
@@ -3286,6 +3329,9 @@ def build_mux_command(
     external_track_name: str | None = None,
     movie_tracks: list[TrackInfo] | None = None,
     external_language: str | None = None,
+    extra_externals: list[MuxExternalInput] | None = None,
+    extra_subtitles: list[MuxSubtitleInput] | None = None,
+    movie_track_syncs: dict[int, tuple[float, float]] | None = None,
 ) -> list[str]:
     if output is None:
         raise AlignError("未指定輸出路徑")
@@ -3293,18 +3339,37 @@ def build_mux_command(
     output_path = Path(output)
     if _same_file(output_path, movie_path.resolve()):
         raise AlignError("輸出不能覆蓋原始 MKV")
-    external_path: Path | None = None
-    if external is not None:
-        external_path = Path(external)
-        if _same_file(output_path, external_path.resolve()):
-            raise AlignError("輸出不能覆蓋外部音軌")
+
+    ext_list: list[MuxExternalInput] = []
+    if extra_externals is not None:
+        ext_list = list(extra_externals)
+    elif external is not None:
         if external_track_id is None:
             raise AlignError("未指定外部音軌 ID")
+        ext_list = [
+            MuxExternalInput(
+                path=Path(external),
+                track_id=int(external_track_id),
+                offset=float(offset),
+                ratio=float(ratio),
+                track_name=external_track_name,
+                language=external_language,
+            )
+        ]
+
+    sub_list: list[MuxSubtitleInput] = list(extra_subtitles) if extra_subtitles is not None else []
+
+    for ext in ext_list:
+        if _same_file(output_path, Path(ext.path).resolve()):
+            raise AlignError("輸出不能覆蓋外部音軌")
+    for sub in sub_list:
+        if _same_file(output_path, Path(sub.path).resolve()):
+            raise AlignError("輸出不能覆蓋外部字幕")
 
     kept_ids_set: set[int] | None = None
     if movie_tracks is not None:
         kept_movie = [t for t in movie_tracks if t.keep]
-        if not kept_movie and external_path is None:
+        if not kept_movie and not ext_list and not sub_list:
             raise AlignError("沒有要保留的軌道")
         unknown = [t for t in movie_tracks if not t.keep and t.type not in _KNOWN_TYPES]
         if unknown:
@@ -3325,17 +3390,17 @@ def build_mux_command(
         for t in movie_tracks:
             if not t.keep:
                 continue
-            if (
-                not ext_inserted
-                and external_path is not None
-                and external_track_id is not None
-                and t.type not in {"video", "audio"}
-            ):
-                order_parts.append(f"1:{external_track_id}")
+            if not ext_inserted and ext_list and t.type not in {"video", "audio"}:
+                for file_idx, ext in enumerate(ext_list, start=1):
+                    order_parts.append(f"{file_idx}:{ext.track_id}")
                 ext_inserted = True
             order_parts.append(f"0:{t.id}")
-        if not ext_inserted and external_path is not None and external_track_id is not None:
-            order_parts.append(f"1:{external_track_id}")
+        if not ext_inserted and ext_list:
+            for file_idx, ext in enumerate(ext_list, start=1):
+                order_parts.append(f"{file_idx}:{ext.track_id}")
+        sub_base = 1 + len(ext_list)
+        for sub_idx, sub in enumerate(sub_list):
+            order_parts.append(f"{sub_base + sub_idx}:{sub.track_id}")
         if order_parts:
             args.extend(["--track-order", ",".join(order_parts)])
 
@@ -3361,26 +3426,52 @@ def build_mux_command(
                 continue
             args.extend(["--track-name", f"{track_id}:{name}"])
 
+    if movie_track_syncs:
+        for track_id, (m_offset, m_ratio) in sorted(movie_track_syncs.items()):
+            if kept_ids_set is not None and track_id not in kept_ids_set:
+                continue
+            _d, _n, _den, m_sync = sync_argument(track_id, m_offset, m_ratio)
+            args.extend(["--sync", m_sync])
+
     args.append(str(movie_path))
 
-    if external_path is not None and external_track_id is not None:
-        _delay_ms, _num, _den, sync = sync_argument(external_track_id, offset, ratio)
-        if movie_tracks is not None and not any(t.type == "audio" and t.keep for t in movie_tracks):
-            args.extend(["--default-track-flag", f"{external_track_id}:yes"])
-        if external_language:
-            args.extend(["--language", f"{external_track_id}:{external_language}"])
-        if external_track_name is not None:
-            args.extend(["--track-name", f"{external_track_id}:{external_track_name}"])
+    no_movie_audio = movie_tracks is not None and not any(t.type == "audio" and t.keep for t in movie_tracks)
+    for idx, ext in enumerate(ext_list):
+        _delay_ms, _num, _den, sync = sync_argument(ext.track_id, ext.offset, ext.ratio)
+        if no_movie_audio and idx == 0:
+            args.extend(["--default-track-flag", f"{ext.track_id}:yes"])
+        if ext.language:
+            args.extend(["--language", f"{ext.track_id}:{ext.language}"])
+        if ext.track_name is not None:
+            args.extend(["--track-name", f"{ext.track_id}:{ext.track_name}"])
         args.extend([
             "--sync", sync,
-            "--audio-tracks", str(external_track_id),
+            "--audio-tracks", str(ext.track_id),
             "--no-video",
             "--no-subtitles",
             "--no-chapters",
             "--no-attachments",
             "--no-buttons",
             "--no-global-tags",
-            str(external_path),
+            str(Path(ext.path)),
+        ])
+
+    for sub in sub_list:
+        _delay_ms, _num, _den, sync = sync_argument(sub.track_id, sub.offset, sub.ratio)
+        if sub.language:
+            args.extend(["--language", f"{sub.track_id}:{sub.language}"])
+        if sub.track_name is not None:
+            args.extend(["--track-name", f"{sub.track_id}:{sub.track_name}"])
+        args.extend([
+            "--sync", sync,
+            "--subtitle-tracks", str(sub.track_id),
+            "--no-video",
+            "--no-audio",
+            "--no-chapters",
+            "--no-attachments",
+            "--no-buttons",
+            "--no-global-tags",
+            str(Path(sub.path)),
         ])
 
     return args
