@@ -1,4 +1,4 @@
-# MKVAudioAlign — MKV 音軌自動對齊 & 軌道挑選工具（v1.1）
+# MKVAudioAlign — MKV 音軌自動對齊 & 軌道挑選工具（v1.2）
 
 以 **外部音軌自動時間對齊** 為主，整合 **單檔軌道挑選與各音軌／字幕改名** 的 Windows 桌面工具（PySide6 GUI）。
 

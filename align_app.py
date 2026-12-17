@@ -22,6 +22,8 @@ from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, Signa
 from PySide6.QtGui import QColor, QCursor, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -64,13 +66,12 @@ from align_logic import (
     SubtitleTrack,
     TrackInfo,
     align_files,
+    align_files_fixed_ratio,
     apply_language_rule,
     apply_manual_tuning,
     apply_preset_rule,
     assign_dropped_files,
     band_score_text,
-    build_audio_export_command,
-    build_audio_output_path,
     build_mux_command,
     build_output_path,
     channel_label,
@@ -82,17 +83,18 @@ from align_logic import (
     formula_text,
     identify_media,
     is_commentary,
+    measure_manual_alignment,
+    minimize_locked_offset,
     language_display,
     language_key,
+    export_aligned_audio,
     offset_text,
     parse_progress,
-    probe_audio_bitrate_kbps,
-    probe_media_duration,
+    plan_aligned_audio,
     probe_tool,
     quote_command,
     ratio_text,
     render_aligned_external,
-    run_ffmpeg_export,
     run_mkvmerge,
     segment_summary_text,
     track_detail,
@@ -101,9 +103,10 @@ from align_logic import (
     type_label,
     sample_range_label,
     validate_suffix,
+    write_condition_file,
 )
 
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 CONTEXT_KEY = r"Software\Classes\SystemFileAssociations\.mkv\shell\MKVAudioAlign"
 _EXTERNAL_LANG_CHOICES: tuple[tuple[str, str], ...] = (
     ("", "保留原語系"),
@@ -203,7 +206,7 @@ def build_style(dark: bool) -> str:
     }}
     QMainWindow, QStatusBar {{ background: {bg}; color: {text}; }}
     QLabel, QCheckBox, QRadioButton {{ background: transparent; }}
-    QLabel#title {{ font-size: 20px; font-weight: 700; }}
+    QLabel#title {{ font-size: 16px; font-weight: 700; }}
     QLabel#subtitle, QLabel#hint, QLabel#path {{ color: {muted}; }}
     QLabel#warning {{ color: #FF9500; }}
     QFrame#subcard {{
@@ -234,8 +237,13 @@ def build_style(dark: bool) -> str:
         background: {field};
         border: 1px solid {line};
         border-radius: 8px;
-        padding: 4px 8px;
+        padding: 2px 6px;
         color: {text};
+    }}
+    QPlainTextEdit[empty="true"] {{
+        background: transparent;
+        border: none;
+        padding: 0px;
     }}
     QLineEdit[invalid="true"] {{
         border: 1px solid #FF3B30;
@@ -268,12 +276,18 @@ def build_style(dark: bool) -> str:
         background: transparent;
         border: 1px solid {line};
         border-radius: 8px;
-        padding: 5px 11px;
+        padding: 3px 9px;
         color: {text};
         font-weight: 600;
     }}
     QPushButton:hover {{ background: {hover}; }}
     QPushButton:disabled {{ color: {muted}; }}
+    QPushButton[sampleOn="true"] {{
+        background: {accent};
+        border: none;
+        color: white;
+    }}
+    QPushButton[sampleOn="true"]:hover {{ background: {accent_hover}; }}
     QPushButton[role="primary"] {{
         background: {accent};
         border: none;
@@ -389,6 +403,66 @@ class ElidedLabel(QLabel):
             self.setToolTip(self._full)
 
 
+class FittingText(QPlainTextEdit):
+    """可選取的結果文字。跟著內容變高，超過上限就在框裡捲動，不把下面的軌道表擠出畫面。"""
+
+    def __init__(self, min_height: int, max_height: int, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._min_h = int(min_height)
+        self._max_h = int(max_height)
+        self._fitting = False
+        self.setReadOnly(True)
+        self.setTabChangesFocus(True)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(self._min_h)
+        font = QFont("Microsoft JhengHei UI")
+        font.setStyleHint(QFont.StyleHint.SansSerif)
+        font.setPointSize(10)
+        self.setFont(font)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        shown = text or ""
+        self.setPlainText(shown)
+        self.setProperty("empty", "true" if shown.strip() in {"", "—"} else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._fit()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(240, self._min_h)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(80, self._min_h)
+
+    def _fit(self) -> None:
+        if self._fitting:
+            return
+        width = self.viewport().width()
+        if width < 40:
+            return
+        self._fitting = True
+        try:
+            self.document().setTextWidth(width)
+            # QPlainTextEdit 的文件高度是行數，不是像素。
+            lines = max(1, int(round(self.document().size().height())))
+            pixels = lines * self.fontMetrics().lineSpacing() + self.frameWidth() * 2 + 12
+            height = int(min(self._max_h, max(self._min_h, pixels)))
+            if abs(self.height() - height) > 1:
+                self.setFixedHeight(height)
+        finally:
+            self._fitting = False
+
+
 class DropFilter(QObject):
     def __init__(self, callback):
         super().__init__()
@@ -406,6 +480,65 @@ class DropFilter(QObject):
                 event.acceptProposedAction()
                 return True
         return False
+
+
+class _WheelGuard(QObject):
+    """滾輪只捲動畫面。下拉選單和數字框要先點一下取得焦點，才接受滾輪改值。"""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        target = self._value_widget(watched)
+        if target is None:
+            return False
+        if target.hasFocus():
+            if watched is not target:
+                target.wheelEvent(event)
+                return True
+            return False
+        if target.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+            target.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._scroll_parent(target, event)
+        return True
+
+    @staticmethod
+    def _value_widget(watched) -> QWidget | None:
+        if isinstance(watched, (QComboBox, QAbstractSpinBox)):
+            return watched
+        if isinstance(watched, QWidget):
+            parent = watched.parentWidget()
+            if isinstance(parent, (QComboBox, QAbstractSpinBox)):
+                return parent
+        return None
+
+    @staticmethod
+    def _scroll_parent(widget: QWidget, event) -> None:
+        pixel_y = event.pixelDelta().y()
+        angle_y = event.angleDelta().y() or event.angleDelta().x()
+        if pixel_y == 0 and angle_y == 0:
+            return
+        parent = widget.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                bar = parent.verticalScrollBar()
+                if bar is not None and bar.maximum() > bar.minimum():
+                    if pixel_y:
+                        pixels = pixel_y
+                    else:
+                        lines = max(1, QApplication.wheelScrollLines())
+                        pixels = int(round(angle_y / 120.0 * lines * widget.fontMetrics().lineSpacing()))
+                    bar.setValue(bar.value() - pixels)
+                    return
+            parent = parent.parentWidget()
+
+
+def _install_wheel_guard() -> None:
+    app = QApplication.instance()
+    if app is None or getattr(app, "_mkv_wheel_guard", None) is not None:
+        return
+    guard = _WheelGuard(app)
+    app.installEventFilter(guard)
+    app._mkv_wheel_guard = guard  # type: ignore[attr-defined]
 
 
 class IdentifyWorker(QThread):
@@ -522,21 +655,68 @@ class AudioExportWorker(QThread):
     def __init__(
         self,
         ffmpeg: str,
+        mkvmerge: str,
         external: Path,
         track: AudioTrack,
-        offset: float,
-        ratio: float,
-        output: Path,
-        duration_s: float | None = None,
+        result: AlignResult,
+        suffix: str,
     ):
         super().__init__()
         self.ffmpeg = ffmpeg
+        self.mkvmerge = mkvmerge
         self.external = external
         self.track = track
-        self.offset = offset
-        self.ratio = ratio
-        self.output = output
-        self.duration_s = duration_s
+        self.result = result
+        self.suffix = suffix
+        self.output: Path | None = None
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        output: Path | None = None
+        try:
+            output = export_aligned_audio(
+                self.external,
+                self.track,
+                self.result,
+                self.suffix,
+                mkvmerge=self.mkvmerge,
+                ffmpeg=self.ffmpeg,
+                cancel=self.cancel_event,
+                on_progress=self.progress.emit,
+                on_log=self.log.emit,
+            )
+            self.output = output
+        except Cancelled:
+            if output is not None:
+                _remove(output)
+            self.failed.emit("已停止")
+            return
+        except Exception as exc:
+            if output is not None:
+                _remove(output)
+            self.failed.emit(str(exc))
+            return
+        if not output.exists() or output.stat().st_size <= 0:
+            _remove(output)
+            self.failed.emit("沒有寫出音軌檔案")
+            return
+        self.succeeded.emit(str(output))
+
+
+class ManualAnalysisWorker(QThread):
+    """檢查手動值，或把速度比鎖成指定值後重算延遲。不會改自動對齊留下的結果。"""
+
+    status = Signal(int, str, bool)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, kind: str, **kwargs):
+        super().__init__()
+        self.kind = kind
+        self.kwargs = kwargs
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -544,36 +724,56 @@ class AudioExportWorker(QThread):
 
     def run(self) -> None:
         try:
-            bitrate = probe_audio_bitrate_kbps(self.ffmpeg, self.external, self.track.ffmpeg_index)
-            total_dur = self.duration_s
-            if not (total_dur and total_dur > 0):
-                total_dur = probe_media_duration(self.ffmpeg, self.external)
-            if total_dur and total_dur > 0:
-                total_dur = max(1.0, total_dur * self.ratio + self.offset)
-            args = build_audio_export_command(
-                self.ffmpeg,
-                self.external,
-                self.track,
-                self.offset,
-                self.ratio,
-                self.output,
-                bitrate_kbps=bitrate,
-            )
-            self.log.emit(quote_command(args))
-            run_ffmpeg_export(args, total_duration=total_dur, on_progress=self.progress.emit, cancel=self.cancel_event)
+            if self.kind == "lock-ratio":
+                result = self._lock_ratio()
+            else:
+                result = measure_manual_alignment(
+                    **self.kwargs,
+                    on_status=self._status,
+                    cancel=self.cancel_event,
+                )
         except Cancelled:
-            _remove(self.output)
             self.failed.emit("已停止")
             return
         except Exception as exc:
-            _remove(self.output)
             self.failed.emit(str(exc))
             return
-        if not self.output.exists() or self.output.stat().st_size <= 0:
-            _remove(self.output)
-            self.failed.emit("ffmpeg 沒有寫出音軌檔案")
-            return
-        self.succeeded.emit(str(self.output))
+        self.succeeded.emit(result)
+
+    def _lock_ratio(self) -> AlignResult:
+        locked = align_files_fixed_ratio(
+            **self.kwargs,
+            on_status=self._status,
+            cancel=self.cancel_event,
+        )
+        if not locked.accepted:
+            return locked
+        try:
+            checked = measure_manual_alignment(
+                ffmpeg=self.kwargs["ffmpeg"],
+                movie=self.kwargs["movie"],
+                movie_audio_index=self.kwargs["movie_track"].ffmpeg_index,
+                external=self.kwargs["external"],
+                external_audio_index=self.kwargs["external_track"].ffmpeg_index,
+                track_id=self.kwargs["external_track"].track_id,
+                offset=locked.offset,
+                ratio=locked.ratio,
+                movie_duration=self.kwargs.get("movie_duration"),
+                external_duration=self.kwargs.get("external_duration"),
+                start_mkv=float(self.kwargs.get("start_mkv") or 0.0),
+                start_ext=float(self.kwargs.get("start_ext") or 0.0),
+                base=locked,
+                on_status=self._status,
+                cancel=self.cancel_event,
+            )
+        except AlignError as exc:
+            locked.notes.append(str(exc))
+            return locked
+        checked.ratio_locked = True
+        return minimize_locked_offset(checked, self.kwargs["external_track"].track_id)
+
+    def _status(self, percent: int, message: str, log_it: bool) -> None:
+        self.status.emit(int(percent), message, bool(log_it))
 
 
 class SettingsDialog(QDialog):
@@ -1247,9 +1447,10 @@ class MainWindow(QMainWindow):
     ):
         super().__init__()
         _no_window_app_id()
+        _install_wheel_guard()
         self.setWindowTitle(f"MKV 音軌對齊 & 軌道挑選 v{APP_VERSION}")
-        self.resize(1120, 960)
-        self.setMinimumSize(780, 560)
+        self.resize(1140, 860)
+        self.setMinimumSize(800, 560)
         if settings_path:
             self.settings = QSettings(settings_path, QSettings.Format.IniFormat)
         else:
@@ -1267,6 +1468,7 @@ class MainWindow(QMainWindow):
         self.align_worker: AlignWorker | None = None
         self.mux_worker: MuxWorker | None = None
         self.export_worker: AudioExportWorker | None = None
+        self.analysis_worker: ManualAnalysisWorker | None = None
         self.result: AlignResult | None = None
         self._auto_result: AlignResult | None = None
         self._syncing_manual: bool = False
@@ -1305,25 +1507,25 @@ class MainWindow(QMainWindow):
     def _build(self) -> None:
         # 整個畫面放進捲動區：視窗不夠高時出現捲軸，而不是把各區塊擠在一起、文字疊住。
         scroll = QScrollArea()
+        scroll.setObjectName("pageScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         central = QWidget()
-        central.setMinimumWidth(840)
+        central.setMinimumWidth(820)
         scroll.setWidget(central)
         self.setCentralWidget(scroll)
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(10, 8, 10, 6)
+        root.setSpacing(6)
 
         header = QHBoxLayout()
+        header.setSpacing(8)
         titles = QVBoxLayout()
-        titles.setSpacing(2)
+        titles.setSpacing(0)
         title = QLabel("MKV 音軌對齊 & 軌道挑選")
         title.setObjectName("title")
-        subtitle = QLabel(
-            "拖進 MKV 可挑選保留的音軌與字幕並改名；也可拖進外部音軌，"
-            "用背景音樂與音效自動對齊時間（口白不同也行）。"
-        )
+        subtitle = QLabel("拖進 MKV 挑軌道改名；外部音軌用背景音樂與音效對齊（口白不同也行）。")
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
         titles.addWidget(title)
@@ -1355,10 +1557,9 @@ class MainWindow(QMainWindow):
         cards.addWidget(self.external_card, 3)
         root.addLayout(cards)
 
-        root.addWidget(self._build_sample_card())
-
+        sample_card = self._build_sample_card()
         align_bar = QHBoxLayout()
-        align_bar.setSpacing(8)
+        align_bar.setSpacing(6)
         self.start_button = QPushButton("對齊")
         self.start_button.setToolTip(
             "依序對齊右側清單裡的全部音軌來源（外部音訊／其他 MKV），以及同檔內有勾選的音軌，\n"
@@ -1372,57 +1573,60 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setFormat("%p%")
-        self.progress.setFixedWidth(180)
+        self.progress.setFixedHeight(22)
         self.status_label = QLabel("拖入 MKV 即可挑選軌道與改名；右側可加入外部音軌，或勾選同檔內音軌重新對齊。")
         self.status_label.setWordWrap(True)
         align_bar.addWidget(self.start_button)
         align_bar.addWidget(self.stop_button)
-        align_bar.addWidget(self.progress)
-        align_bar.addWidget(self.status_label, 1)
-        root.addLayout(align_bar)
+        align_bar.addWidget(self.progress, 1)
+        sample_card.layout().addLayout(align_bar)
+        sample_card.layout().addWidget(self.status_label)
+        root.addWidget(sample_card)
 
         result_card = QFrame()
         result_card.setObjectName("card")
         result_layout = QGridLayout(result_card)
-        result_layout.setContentsMargins(12, 8, 12, 8)
-        result_layout.setHorizontalSpacing(10)
-        result_layout.setVerticalSpacing(4)
-        result_layout.setColumnStretch(1, 1)
-        result_layout.setColumnStretch(3, 1)
+        result_layout.setContentsMargins(10, 6, 10, 6)
+        result_layout.setHorizontalSpacing(8)
+        result_layout.setVerticalSpacing(3)
+        result_layout.setColumnStretch(1, 2)
+        result_layout.setColumnStretch(3, 2)
+        result_layout.setColumnStretch(5, 3)
         section = QLabel("對齊結果")
         section.setObjectName("section")
         result_layout.addWidget(section, 0, 0)
         self.warning_label = QLabel("")
         self.warning_label.setObjectName("warning")
         self.warning_label.setWordWrap(True)
-        result_layout.addWidget(self.warning_label, 0, 1, 1, 3)
+        result_layout.addWidget(self.warning_label, 0, 1, 1, 5)
 
-        self.offset_value = self._result_cell(result_layout, 1, 0, "時間偏移 offset")
-        self.ratio_value = self._result_cell(result_layout, 1, 2, "速度比 ratio")
-        self.window_value = self._result_cell(result_layout, 2, 0, "對齊區間")
-        self.score_value = self._result_cell(result_layout, 2, 2, "重合分數")
-        self.formula_value = self._result_cell(result_layout, 3, 0, "對應公式")
-        self.band_value = self._result_cell(result_layout, 3, 2, "頻帶")
-
-        result_layout.addWidget(QLabel("音效錨點"), 4, 0)
-        self.checkpoint_value = QLabel("—")
-        self.checkpoint_value.setWordWrap(True)
-        self.checkpoint_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        result_layout.addWidget(self.checkpoint_value, 4, 1, 1, 3)
+        self.offset_value = self._result_cell(result_layout, 1, 0, "時間偏移", "正值表示外部音軌延後。這就是 mkvmerge 的 delay。")
+        self.ratio_value = self._result_cell(result_layout, 1, 2, "速度比", "大於 1 會把外部音軌的時間軸拉長。")
+        self.window_value = self._result_cell(result_layout, 1, 4, "對齊區間")
+        self.score_value = self._result_cell(result_layout, 2, 0, "重合分數")
+        self.band_value = self._result_cell(result_layout, 2, 2, "頻帶", span=3)
+        pair = QHBoxLayout()
+        pair.setSpacing(8)
+        formula_row, self.formula_value = self._fit_row("對應公式", 34, 64)
+        anchor_row, self.checkpoint_value = self._fit_row("音效錨點", 34, 72)
+        pair.addLayout(formula_row, 1)
+        pair.addLayout(anchor_row, 1)
+        result_layout.addLayout(pair, 3, 0, 1, 6)
 
         _manual_label = QLabel("手動微調")
-        result_layout.addWidget(_manual_label, 5, 0, Qt.AlignmentFlag.AlignTop)
+        _manual_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        result_layout.addWidget(_manual_label, 4, 0, Qt.AlignmentFlag.AlignTop)
         manual_box = QVBoxLayout()
-        manual_box.setSpacing(4)
+        manual_box.setSpacing(3)
         manual_row = QHBoxLayout()
-        manual_row.setSpacing(5)
+        manual_row.setSpacing(4)
         manual_row.addWidget(QLabel("延遲"))
         self.manual_delay_spin = QSpinBox()
         self.manual_delay_spin.setRange(-3_600_000, 3_600_000)
         self.manual_delay_spin.setSingleStep(10)
         self.manual_delay_spin.setSuffix(" ms")
         self.manual_delay_spin.setFixedWidth(115)
-        self.manual_delay_spin.setToolTip("正值＝外部音軌延後播放；負值＝外部音軌提早播放")
+        self.manual_delay_spin.setToolTip("正值＝外部音軌延後播放；負值＝提早。改了延遲或速度比，分段會取消，整軌回到同一組。")
         self.manual_delay_spin.valueChanged.connect(lambda *_: self._on_manual_spin_changed())
         manual_row.addWidget(self.manual_delay_spin)
 
@@ -1434,27 +1638,25 @@ class MainWindow(QMainWindow):
             manual_row.addWidget(nbtn)
             self._manual_nudge_btns.append(nbtn)
 
-        manual_row.addStretch(1)
-        manual_row2 = QHBoxLayout()
-        manual_row2.setSpacing(5)
-        manual_row2.addWidget(QLabel("速度比"))
+        manual_row.addSpacing(10)
+        manual_row.addWidget(QLabel("速度比"))
         self.manual_ratio_spin = QDoubleSpinBox()
         self.manual_ratio_spin.setDecimals(7)
         self.manual_ratio_spin.setRange(0.5000000, 2.0000000)
         self.manual_ratio_spin.setSingleStep(0.0000500)
         self.manual_ratio_spin.setValue(1.0000000)
-        self.manual_ratio_spin.setFixedWidth(125)
+        self.manual_ratio_spin.setFixedWidth(118)
         self.manual_ratio_spin.setToolTip("外部時間軸縮放比（>1 拉長變慢；<1 縮短變快）")
         self.manual_ratio_spin.valueChanged.connect(lambda *_: self._on_manual_spin_changed())
-        manual_row2.addWidget(self.manual_ratio_spin)
-
+        manual_row.addWidget(self.manual_ratio_spin)
         self.manual_ratio_preset = QComboBox()
-        self.manual_ratio_preset.setMinimumWidth(150)
+        self.manual_ratio_preset.setMinimumWidth(128)
         for label_text, val in _RATIO_PRESETS:
             self.manual_ratio_preset.addItem(label_text, val)
         self.manual_ratio_preset.currentIndexChanged.connect(self._on_manual_preset_picked)
-        manual_row2.addWidget(self.manual_ratio_preset, 1)
-
+        manual_row.addWidget(self.manual_ratio_preset, 1)
+        manual_row2 = QHBoxLayout()
+        manual_row2.setSpacing(4)
         self.apply_manual_btn = QPushButton("套用手動值")
         self.apply_manual_btn.setToolTip("直接使用目前手動設定的延遲與速度比作為對齊參數")
         self.apply_manual_btn.clicked.connect(self.apply_current_manual_values)
@@ -1463,28 +1665,53 @@ class MainWindow(QMainWindow):
         self.reset_manual_btn.clicked.connect(self.reset_manual_tuning)
         manual_row2.addWidget(self.apply_manual_btn)
         manual_row2.addWidget(self.reset_manual_btn)
+        self.check_manual_btn = QPushButton("檢查前中後")
+        self.check_manual_btn.setToolTip(
+            "用目前打的延遲和速度比，比對前段、中段、尾段的波形，列出每段差幾毫秒。不會改你打的數字。"
+        )
+        self.check_manual_btn.clicked.connect(self.start_manual_check)
+        self.lock_ratio_btn = QPushButton("同速重算延遲")
+        self.lock_ratio_btn.setToolTip(
+            "把速度比強制設成 1。先在取樣範圍找延遲，再用前、中、尾的波形把延遲收到最大時間差最小。速度比維持 1，不重新編碼，音高不變。"
+        )
+        self.lock_ratio_btn.clicked.connect(self.start_lock_ratio)
+        manual_row2.addWidget(self.check_manual_btn)
+        manual_row2.addWidget(self.lock_ratio_btn)
+        manual_row2.addStretch(1)
         manual_box.addLayout(manual_row)
         manual_box.addLayout(manual_row2)
-        result_layout.addLayout(manual_box, 5, 1, 1, 3)
+        result_layout.addLayout(manual_box, 4, 1, 1, 5)
 
-        sync_label = QLabel("mkvmerge --sync")
-        self.sync_edit = QLineEdit()
-        self.sync_edit.setReadOnly(True)
+        sync_label = QLabel("寫入參數")
+        sync_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        sync_label.setToolTip("一整段時是 mkvmerge --sync。分成多段時，另存會依各段改時間戳。")
+        result_layout.addWidget(sync_label, 5, 0, Qt.AlignmentFlag.AlignTop)
+        self.sync_edit = FittingText(34, 72)
+        self.sync_edit.setText("—")
+        self.sync_edit.setToolTip(sync_label.toolTip())
         self.copy_button = QPushButton("複製")
+        self.copy_button.setToolTip("複製這格的寫入參數")
         self.copy_button.clicked.connect(self.copy_sync)
-        result_layout.addWidget(sync_label, 6, 0)
+        self.export_condition_button = QPushButton("匯出對齊條件")
+        self.export_condition_button.setToolTip(
+            "把目前的偏移、速度比（多段時含各段）存成條件檔。批次工具可匯入，也可以在那裡自己輸入同一組數字。"
+        )
+        self.export_condition_button.clicked.connect(self.export_condition)
         sync_row = QHBoxLayout()
+        sync_row.setSpacing(8)
         sync_row.addWidget(self.sync_edit, 1)
-        sync_row.addWidget(self.copy_button)
-        result_layout.addLayout(sync_row, 6, 1, 1, 3)
+        sync_row.addWidget(self.copy_button, 0, Qt.AlignmentFlag.AlignTop)
+        sync_row.addWidget(self.export_condition_button, 0, Qt.AlignmentFlag.AlignTop)
+        result_layout.addLayout(sync_row, 5, 1, 1, 5)
         root.addWidget(result_card)
 
         # --- 軌道挑選與名稱設定區塊（整合 MKVTrackPicker 單檔功能）---
         tracks_card = QFrame()
         tracks_card.setObjectName("card")
+        tracks_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         tracks_layout = QVBoxLayout(tracks_card)
-        tracks_layout.setContentsMargins(12, 10, 12, 10)
-        tracks_layout.setSpacing(6)
+        tracks_layout.setContentsMargins(10, 6, 10, 6)
+        tracks_layout.setSpacing(4)
 
         tracks_top = QHBoxLayout()
         tracks_title = QLabel("MKV 軌道挑選與音軌／字幕名稱設定")
@@ -1499,7 +1726,7 @@ class MainWindow(QMainWindow):
 
         filter_bar = QGridLayout()
         filter_bar.setHorizontalSpacing(6)
-        filter_bar.setVerticalSpacing(6)
+        filter_bar.setVerticalSpacing(4)
         self.preset_ja_zh_btn = QPushButton("只留日語音軌 + 中文字幕")
         self.preset_ja_zh_btn.setToolTip("保留日語音軌與所有中文字幕（繁／簡／粵等），取消其他語系")
         self.preset_ja_zh_btn.clicked.connect(lambda: self.apply_track_preset("ja-zh"))
@@ -1546,7 +1773,8 @@ class MainWindow(QMainWindow):
         self.track_table.setColumnWidth(5, 190)
         self.track_table.setColumnWidth(6, 270)
         t_header.setStretchLastSection(False)
-        self.track_table.setMinimumHeight(220)
+        self.track_table.setMinimumHeight(140)
+        self.track_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.track_table.setToolTip("「標記 / 套用對齊數據」欄可選擇該軌要套用哪一組對齊數據（offset 與速度比）；同檔內音軌對齊後會自動套用新數據。")
         self.track_table.itemChanged.connect(self._on_table_check_changed)
         tracks_layout.addWidget(self.track_table, 1)
@@ -1574,7 +1802,7 @@ class MainWindow(QMainWindow):
         save_bar.addWidget(self.reveal_output_btn)
         self.save_audio_button = QPushButton("另存對齊後原音軌")
         self.save_audio_button.setToolTip(
-            "將外部音軌按對齊後的偏移與速度比重新存成原本的音軌格式（如 .ac3 / .aac / .m4a / .flac / .wav / .mp3），不修改原檔"
+            "跟批次音軌對齊同一套無損方式另存：不重新編碼原音訊。M4A 往後移會補靜音封包，沒有時間戳的格式存成 .mka。不修改原檔。"
         )
         self.save_audio_button.clicked.connect(self.save_aligned_audio)
         save_bar.addWidget(self.save_audio_button)
@@ -1589,8 +1817,8 @@ class MainWindow(QMainWindow):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("記錄")
-        self.log.setMinimumHeight(85)
-        self.log.setMaximumHeight(130)
+        self.log.setFixedHeight(68)
+        self.log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         root.addWidget(self.log)
         self._clear_result()
 
@@ -1599,13 +1827,11 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(4)
         heading = QLabel(title)
         heading.setObjectName("section")
-        hint_label = QLabel(hint)
-        hint_label.setObjectName("hint")
-        hint_label.setWordWrap(True)
+        heading.setToolTip(hint)
         path_label = ElidedLabel("尚未選擇")
         path_label.setObjectName("path")
         combo = QComboBox()
@@ -1623,7 +1849,6 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(browse)
         btn_row.addStretch(1)
         layout.addWidget(heading)
-        layout.addWidget(hint_label)
         layout.addWidget(path_label)
         layout.addWidget(combo)
         layout.addWidget(note)
@@ -1636,22 +1861,19 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(4)
 
         heading = QLabel("待對齊音軌")
         heading.setObjectName("section")
-        hint = QLabel("拖入外部音訊或其他 MKV 加入清單；或在下方勾選本檔其他音軌重新對齊。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
+        heading.setToolTip("拖入外部音訊或其他 MKV 加入清單；或在下方勾選本檔其他音軌重新對齊。")
         layout.addWidget(heading)
-        layout.addWidget(hint)
 
         group = QFrame()
         group.setObjectName("subcard")
         group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(10, 8, 10, 8)
-        group_layout.setSpacing(4)
+        group_layout.setContentsMargins(8, 4, 8, 4)
+        group_layout.setSpacing(2)
         self.same_file_realign_check = QCheckBox("同檔內音軌重新對齊")
         self.same_file_realign_check.setToolTip(
             "以左側選的參考音軌為基準，把同一個 MKV 內其他音軌重新對齊。\n"
@@ -1683,8 +1905,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(group)
 
         self.external_list = QListWidget()
-        self.external_list.setMinimumHeight(108)
-        self.external_list.setMaximumHeight(190)
+        self.external_list.setMinimumHeight(56)
+        self.external_list.setMaximumHeight(96)
         self.external_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.external_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.external_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1730,6 +1952,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.external_lang_combo, 2, 3)
         grid.setColumnStretch(1, 3)
         grid.setColumnStretch(3, 2)
+        self.source_detail.setVisible(False)
         layout.addWidget(self.source_detail)
 
         note = QLabel("")
@@ -1775,22 +1998,15 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(6)
-
-        title = QLabel("取樣範圍")
-        title.setObjectName("section")
-        hint = QLabel(
-            "片頭有廣告時，把起點填到正片開始之後；參考與待對齊音軌的起點可各填各的。"
-            "比對區間＝只比這一段。"
-        )
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        layout.addWidget(title)
-        layout.addWidget(hint)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(4)
 
         start_row = QHBoxLayout()
         start_row.setSpacing(6)
+        title = QLabel("取樣範圍")
+        title.setObjectName("section")
+        title.setToolTip("片頭有廣告時，參考和外部可以各填各的起點。比對區間只聽這一段；分鐘按鈕只是把數字填上。")
+        start_row.addWidget(title)
         start_row.addWidget(QLabel("參考起點"))
         mkv_min, mkv_sec = self._load_clock("sample_mkv_min", "sample_mkv_sec", 0, 0)
         self.sample_mkv_min = self._clock_spin(999, " 分", "參考音軌從第幾分鐘之後開始取樣")
@@ -1830,12 +2046,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, m=minutes: self.set_sample_length(m))
             length_row.addWidget(button)
             self.sample_preset_buttons[minutes] = button
-        self.sample_hint = QLabel("")
-        self.sample_hint.setObjectName("warning")
-        length_row.addWidget(self.sample_hint)
-        length_row.addStretch(1)
-        layout.addLayout(length_row)
-
+        length_row.addSpacing(8)
         self.hard_align_check = QCheckBox("艱困比對模式")
         self.hard_align_check.setToolTip(
             "從起點比到音軌結尾，給短區間對不準時用。會比較久，也比較吃記憶體。片頭廣告仍可用上面的起點跳過。"
@@ -1843,7 +2054,13 @@ class MainWindow(QMainWindow):
         saved_hard = str(self.settings.value("hard_align", "false") or "false").lower() in {"1", "true", "yes"}
         self.hard_align_check.setChecked(saved_hard)
         self.hard_align_check.toggled.connect(self._on_hard_align_toggled)
-        layout.addWidget(self.hard_align_check)
+        length_row.addWidget(self.hard_align_check)
+        length_row.addStretch(1)
+        layout.addLayout(length_row)
+        self.sample_hint = QLabel("")
+        self.sample_hint.setObjectName("warning")
+        self.sample_hint.setWordWrap(True)
+        layout.addWidget(self.sample_hint)
 
         for spin in (
             self.sample_mkv_min,
@@ -1912,12 +2129,24 @@ class MainWindow(QMainWindow):
     def _refresh_sample_hint(self) -> None:
         if self.hard_align_check.isChecked():
             self.sample_hint.setText("會從起點聽到結尾，比對區間這時不用填。")
-            return
-        _start_mkv, _start_ext, length = self.sample_span()
-        if length < 8:
-            self.sample_hint.setText("比對區間至少要 8 秒。")
         else:
-            self.sample_hint.setText("")
+            _start_mkv, _start_ext, length = self.sample_span()
+            if length < 8:
+                self.sample_hint.setText("比對區間至少要 8 秒。")
+            else:
+                self.sample_hint.setText("")
+        self.sample_hint.setVisible(bool(self.sample_hint.text()))
+        self._mark_sample_presets()
+
+    def _mark_sample_presets(self) -> None:
+        hard = self.hard_align_check.isChecked()
+        minutes = self.sample_len_min.value()
+        seconds = self.sample_len_sec.value()
+        for value, button in self.sample_preset_buttons.items():
+            on = (not hard) and seconds == 0 and minutes == value
+            button.setProperty("sampleOn", "true" if on else "false")
+            button.style().unpolish(button)
+            button.style().polish(button)
 
     def _sample_too_short(
         self,
@@ -1934,13 +2163,40 @@ class MainWindow(QMainWindow):
                 return "外部音軌從這個起點之後剩下不到 8 秒，請把外部起點往前移。"
         return ""
 
-    def _result_cell(self, layout: QGridLayout, row: int, col: int, name: str) -> QLabel:
-        layout.addWidget(QLabel(name), row, col)
+    def _result_cell(
+        self,
+        layout: QGridLayout,
+        row: int,
+        col: int,
+        name: str,
+        tooltip: str = "",
+        span: int = 1,
+    ) -> QLabel:
+        label = QLabel(name)
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        if tooltip:
+            label.setToolTip(tooltip)
+        layout.addWidget(label, row, col, Qt.AlignmentFlag.AlignTop)
         value = QLabel("—")
         value.setWordWrap(True)
+        value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(value, row, col + 1)
+        if span > 1:
+            layout.addWidget(value, row, col + 1, 1, span)
+        else:
+            layout.addWidget(value, row, col + 1)
         return value
+
+    def _fit_row(self, name: str, min_height: int, max_height: int) -> tuple[QHBoxLayout, FittingText]:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        label = QLabel(name)
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        value = FittingText(min_height, max_height)
+        value.setText("—")
+        row.addWidget(label, 0, Qt.AlignmentFlag.AlignTop)
+        row.addWidget(value, 1)
+        return row, value
 
     def _refresh_tool_status(self) -> None:
         mkv_ver = probe_tool(self.mkvmerge)
@@ -2282,7 +2538,7 @@ class MainWindow(QMainWindow):
         src = self._active_source()
         if hasattr(self, "source_detail"):
             # 同檔內音軌的軌道固定、名稱與語系在下方軌道表改，所以不顯示來源細節
-            self.source_detail.setVisible(not (src is not None and src.in_place))
+            self.source_detail.setVisible(src is not None and not src.in_place)
             self.in_place_tools.setVisible(any(s.in_place for s in self.external_sources))
         if src is None:
             self.external_path_label.setText("尚未選擇")
@@ -3484,6 +3740,9 @@ class MainWindow(QMainWindow):
         if self.export_worker is not None and self.export_worker.isRunning():
             self.export_worker.cancel()
             self.status_label.setText("正在停止…")
+        if self.analysis_worker is not None and self.analysis_worker.isRunning():
+            self.analysis_worker.cancel()
+            self.status_label.setText("正在停止…")
 
     def _on_status(self, percent: int, message: str, log_it: bool) -> None:
         self.progress.setValue(percent)
@@ -3616,7 +3875,15 @@ class MainWindow(QMainWindow):
             if result.cut_mismatch:
                 notes.append("有錨點落差很大，兩邊可能是不同剪輯版本（增減片段）。")
             self.warning_label.setText("".join(notes))
-            if result.manual_adjusted:
+            if result.ratio_locked and result.checked_manual:
+                self.status_label.setText(
+                    "速度比已固定為 1，並依前、中、尾把延遲收到最大時間差最小。前中後的時間差寫在音效錨點。"
+                )
+            elif result.checked_manual:
+                self.status_label.setText("已用目前的手動值比對前、中、尾。這組數字沒有被改掉。")
+            elif result.ratio_locked:
+                self.status_label.setText("速度比已固定為 1，並依取樣範圍重算延遲。")
+            elif result.manual_adjusted:
                 self.status_label.setText("已套用手動微調參數。可在下方確認軌道與名稱後另存。")
             elif result.piecewise and len(result.segments) >= 2:
                 self.status_label.setText(
@@ -3658,6 +3925,12 @@ class MainWindow(QMainWindow):
             return
         self.apply_current_manual_values()
 
+    def _manual_base(self) -> AlignResult | None:
+        src = self._active_source()
+        if src is not None:
+            return src.result if src.result is not None else src.auto_result
+        return self.result if self.result is not None else self._auto_result
+
     def apply_current_manual_values(self) -> None:
         if self._running():
             return
@@ -3665,16 +3938,23 @@ class MainWindow(QMainWindow):
         ext_track = src.selected_track() if src is not None else None
         track_id = ext_track.track_id if ext_track is not None else 0
         offset = self.manual_delay_spin.value() / 1000.0
-        ratio = self.manual_ratio_spin.value()
-        base_auto = src.auto_result if src is not None else self._auto_result
+        ratio = float(self.manual_ratio_spin.value())
+        base = self._manual_base()
         try:
-            tuned = apply_manual_tuning(base_auto, offset, ratio, track_id, is_manual=True)
+            tuned = apply_manual_tuning(base, offset, ratio, track_id, is_manual=True)
         except AlignError as exc:
             self.warning_label.setText(str(exc))
             return
+        changed = (
+            base is None
+            or abs(base.offset - offset) > 5e-4
+            or abs(base.ratio - ratio) > 5e-7
+        )
         if src is not None:
             src.result = tuned
         self._render_result(tuned)
+        if tuned.accepted and tuned.checked_manual and changed:
+            self.status_label.setText("已套用手動微調參數。前中後的時間差已按新的數字重算。")
 
     def reset_manual_tuning(self) -> None:
         src = self._active_source()
@@ -3682,6 +3962,120 @@ class MainWindow(QMainWindow):
         if base_auto is None or self._running():
             return
         self.show_result(base_auto)
+
+    def _analysis_tracks(self) -> tuple[Path, AudioTrack, ExternalSource, Path, AudioTrack] | None:
+        movie = self.paths.get("movie")
+        movie_track = self._selected("movie")
+        src = self._active_source()
+        external_track = src.selected_track() if src is not None else None
+        external = None if src is None else src.path
+        if movie is None or movie_track is None or src is None or external is None or external_track is None:
+            self._append("請先放入參考音軌和外部音軌。")
+            return None
+        if not probe_tool(self.ffmpeg):
+            QMessageBox.warning(
+                self,
+                "找不到 ffmpeg",
+                f"找不到可用的 ffmpeg：{self.ffmpeg}\n請點右上角「設定（執行檔路徑）」指定 ffmpeg.exe。",
+            )
+            return None
+        return movie, movie_track, src, external, external_track
+
+    def start_manual_check(self) -> None:
+        if self._running():
+            return
+        picked = self._analysis_tracks()
+        if picked is None:
+            return
+        movie, movie_track, src, external, external_track = picked
+        start_mkv, start_ext, _length = self.sample_span()
+        movie_info = self.infos.get("movie")
+        self.progress.setValue(0)
+        self.status_label.setText("正在用手動值檢查前、中、尾…")
+        self._append("用目前的手動延遲和速度比檢查前、中、尾，不會改這組數字。")
+        worker = ManualAnalysisWorker(
+            "check",
+            ffmpeg=self.ffmpeg,
+            movie=movie,
+            movie_audio_index=movie_track.ffmpeg_index,
+            external=external,
+            external_audio_index=external_track.ffmpeg_index,
+            track_id=external_track.track_id,
+            offset=self.manual_delay_spin.value() / 1000.0,
+            ratio=float(self.manual_ratio_spin.value()),
+            movie_duration=None if movie_info is None else movie_info.duration_s,
+            external_duration=None if src.info is None else src.info.duration_s,
+            start_mkv=start_mkv,
+            start_ext=start_ext,
+            base=self._manual_base(),
+        )
+        self._start_analysis(worker)
+
+    def start_lock_ratio(self) -> None:
+        if self._running():
+            return
+        picked = self._analysis_tracks()
+        if picked is None:
+            return
+        movie, movie_track, src, external, external_track = picked
+        start_mkv, start_ext, length = self.sample_span()
+        hard = self.hard_align_check.isChecked()
+        if not hard and length < 8:
+            self.status_label.setText("比對區間至少要 8 秒。")
+            self._append("比對區間至少要 8 秒。請填分鐘和秒，或按 1／5／10／30／60 分。")
+            return
+        short = self._sample_too_short(start_mkv, start_ext, self.infos.get("movie"), src.info)
+        if short:
+            self.status_label.setText(short)
+            self._append(short)
+            return
+        self.progress.setValue(0)
+        self.status_label.setText("速度比固定為 1，正在重算延遲…")
+        self._append("速度比固定為 1，依目前取樣範圍重算延遲，再檢查前、中、尾。")
+        movie_info = self.infos.get("movie")
+        worker = ManualAnalysisWorker(
+            "lock-ratio",
+            movie=movie,
+            movie_track=movie_track,
+            external=external,
+            external_track=external_track,
+            ffmpeg=self.ffmpeg,
+            ratio=1.0,
+            movie_duration=None if movie_info is None else movie_info.duration_s,
+            external_duration=None if src.info is None else src.info.duration_s,
+            start_mkv=start_mkv,
+            start_ext=start_ext,
+            windows=None if hard else [length],
+            full_span=hard,
+        )
+        self._start_analysis(worker)
+
+    def _start_analysis(self, worker: ManualAnalysisWorker) -> None:
+        worker.status.connect(self._on_status)
+        worker.succeeded.connect(self._on_analysis_done)
+        worker.failed.connect(self._on_analysis_failed)
+        self.analysis_worker = worker
+        self._keep(worker)
+        self._refresh_buttons()
+        worker.start()
+
+    def _on_analysis_done(self, result: object) -> None:
+        if isinstance(result, AlignResult):
+            src = self._active_source()
+            if src is not None:
+                src.result = result
+            self._sync_manual_spins(result)
+            self._render_result(result)
+            for note in result.notes:
+                self._append(note)
+            if result.checkpoints and not result.checked_manual:
+                self._append(checkpoint_summary_text(result))
+        self._refresh_buttons()
+
+    def _on_analysis_failed(self, message: str) -> None:
+        self.status_label.setText(message)
+        self._append(message)
+        self._refresh_buttons()
 
     def _clear_result_display_only(self) -> None:
         self.result = None
@@ -3706,7 +4100,7 @@ class MainWindow(QMainWindow):
             self.checkpoint_value,
         ):
             label.setText("—")
-        self.sync_edit.clear()
+        self.sync_edit.setText("—")
         self.warning_label.setText("")
         self.progress.setValue(0)
 
@@ -3721,7 +4115,7 @@ class MainWindow(QMainWindow):
 
     def copy_sync(self) -> None:
         text = self.sync_edit.text().strip()
-        if not text:
+        if not text or text == "—":
             return
         QApplication.clipboard().setText(text)
         self.statusBar().showMessage("已複製 mkvmerge 參數", 3000)
@@ -4000,6 +4394,53 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
         worker.start()
 
+    def _can_export_condition(self) -> bool:
+        if self._running():
+            return False
+        src = self._active_source()
+        result = src.result if src is not None else self.result
+        return result is not None and bool(result.accepted)
+
+    def export_condition(self) -> None:
+        if not self._can_export_condition():
+            return
+        src = self._active_source()
+        result = src.result if src is not None and src.result is not None else self.result
+        if result is None:
+            return
+        if src is not None:
+            suggested = src.path.with_name(src.path.stem + ".align.json")
+        else:
+            suggested = Path.home() / "alignment.align.json"
+        chosen, _selected = QFileDialog.getSaveFileName(
+            self,
+            "匯出對齊條件",
+            str(suggested),
+            "對齊條件 (*.align.json);;JSON (*.json)",
+        )
+        if not chosen:
+            return
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".json":
+            dest = dest.with_suffix(".align.json")
+        if src is not None:
+            try:
+                if dest.resolve() == src.path.resolve():
+                    QMessageBox.warning(self, "匯出對齊條件", "條件檔不能覆蓋音軌本身")
+                    return
+            except OSError:
+                pass
+        try:
+            write_condition_file(dest, result)
+        except AlignError as exc:
+            QMessageBox.warning(self, "匯出對齊條件", str(exc))
+            return
+        except OSError as exc:
+            QMessageBox.warning(self, "匯出對齊條件", str(exc))
+            return
+        self._append(f"已匯出對齊條件 {dest}")
+        self.status_label.setText(f"已匯出對齊條件 {dest.name}")
+
     def _can_save_audio(self) -> bool:
         if self._running():
             return False
@@ -4017,6 +4458,13 @@ class MainWindow(QMainWindow):
     def save_aligned_audio(self) -> None:
         if not self._can_save_audio():
             return
+        if not probe_tool(self.mkvmerge):
+            QMessageBox.warning(
+                self,
+                "找不到 mkvmerge",
+                f"找不到可用的 mkvmerge：{self.mkvmerge}\n請點右上角「設定（執行檔路徑）」指定 mkvmerge.exe。",
+            )
+            return
         if not probe_tool(self.ffmpeg):
             QMessageBox.warning(
                 self,
@@ -4028,24 +4476,34 @@ class MainWindow(QMainWindow):
         assert src is not None
         external = src.path
         ext_track = src.selected_track()
-        ext_info = src.info
         result = src.result
         assert ext_track is not None and result is not None
         try:
             suffix = validate_suffix(self.suffix_edit.text())
-            output = build_audio_output_path(external, ext_track, suffix)
+            output, note = plan_aligned_audio(
+                external, ext_track, result, suffix, self.mkvmerge, self.ffmpeg
+            )
         except AlignError as exc:
             QMessageBox.warning(self, "另存對齊後原音軌", str(exc))
             return
 
-        msg = (
-            f"將音軌來源按 MKV 對齊後的時間重新輸出成原音軌格式（{output.suffix}）：\n"
-            f"{output}\n\n"
-            f"• 來源：{external.name}（{ext_track.label()}）\n"
-            f"• 時間偏移：{offset_text(result.offset)}\n"
-            f"• 速度比：{ratio_text(result.ratio, result.ratio_num, result.ratio_den)}\n"
-            f"原始檔案不會被修改，確定要開始輸出嗎？"
-        )
+        lines = [
+            "將用無損方式另存對齊後的音軌，不重新編碼原音訊：",
+            str(output),
+            "",
+            f"• 來源：{external.name}（{ext_track.label()}）",
+            f"• 時間偏移：{offset_text(result.offset)}",
+            f"• 速度比：{ratio_text(result.ratio, result.ratio_num, result.ratio_den)}",
+        ]
+        if note:
+            lines.append(f"• {note}")
+        if result.piecewise and len(result.segments) >= 2 and not result.manual_adjusted:
+            lines.append("• 多區段會逐段改時間戳。")
+        lines.append("")
+        lines.append("原始檔案不會被修改。速度比只改時間戳，音高會跟著變。")
+        if output.suffix.lower() in {".m4a", ".m4b", ".mp4", ".mov"} and result.delay_ms > 0:
+            lines.append("往後移會補上靜音封包，解碼後的波形才會跟著延遲。")
+        msg = "\n".join(lines)
         answer = QMessageBox.question(
             self,
             "另存對齊後原音軌",
@@ -4060,12 +4518,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"正在輸出對齊後音軌 {output.name}…")
         worker = AudioExportWorker(
             self.ffmpeg,
+            self.mkvmerge,
             external,
             ext_track,
-            result.offset,
-            result.ratio,
-            output,
-            duration_s=None if ext_info is None else ext_info.duration_s,
+            result,
+            suffix,
         )
         worker.progress.connect(self.progress.setValue)
         worker.log.connect(self._append)
@@ -4095,7 +4552,8 @@ class MainWindow(QMainWindow):
         align_busy = self.align_worker is not None and self.align_worker.isRunning()
         mux_busy = self.mux_worker is not None and self.mux_worker.isRunning()
         export_busy = self.export_worker is not None and self.export_worker.isRunning()
-        return align_busy or mux_busy or export_busy
+        analysis_busy = self.analysis_worker is not None and self.analysis_worker.isRunning()
+        return align_busy or mux_busy or export_busy or analysis_busy
 
     def _refresh_buttons(self) -> None:
         if not hasattr(self, "start_button"):
@@ -4145,6 +4603,10 @@ class MainWindow(QMainWindow):
         self.reset_manual_btn.setEnabled(
             can_manual and cur_auto is not None and cur_res is not None and cur_res.manual_adjusted
         )
+        if hasattr(self, "check_manual_btn"):
+            can_analyze = movie_has_audio and self._selected("external") is not None and not running
+            self.check_manual_btn.setEnabled(can_analyze)
+            self.lock_ratio_btn.setEnabled(can_analyze)
         kept_ext = self._kept_external_sources()
         kept_esubs = self._kept_external_subtitles()
         if len(kept_ext) > 1:
@@ -4154,6 +4616,8 @@ class MainWindow(QMainWindow):
         else:
             self.save_button.setText("重新組合並另存 MKV")
         self.save_audio_button.setEnabled(self._can_save_audio())
+        if hasattr(self, "export_condition_button"):
+            self.export_condition_button.setEnabled(self._can_export_condition())
         self.save_button.setEnabled(self._can_save())
 
     def _append(self, text: str) -> None:
@@ -4180,6 +4644,8 @@ class MainWindow(QMainWindow):
             self.mux_worker.cancel()
         if self.export_worker is not None:
             self.export_worker.cancel()
+        if self.analysis_worker is not None:
+            self.analysis_worker.cancel()
         for worker in list(self.workers):
             worker.wait(1500)
         event.accept()

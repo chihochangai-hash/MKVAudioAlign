@@ -10,7 +10,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QScrollArea
 
 from align_logic import (
     AlignResult,
@@ -63,6 +65,50 @@ class WindowTests(unittest.TestCase):
         APP.processEvents()
         self.folder.cleanup()
 
+    def _wheel(self, widget, notches: int) -> None:
+        center = widget.rect().center()
+        event = QWheelEvent(
+            QPointF(center),
+            QPointF(widget.mapToGlobal(center)),
+            QPoint(0, 0),
+            QPoint(0, notches * 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(widget, event)
+        APP.processEvents()
+
+    def test_wheel_scrolls_page_without_changing_values(self) -> None:
+        self.window.show()
+        self.window.resize(1100, 460)
+        APP.processEvents()
+        scroll = self.window.findChild(QScrollArea, "pageScroll")
+        assert scroll is not None
+        self.assertLess(scroll.widget().sizeHint().height(), 980)
+        spin = self.window.sample_len_min
+        target = spin.lineEdit() if spin.lineEdit() is not None else spin
+        spin.clearFocus()
+        before = spin.value()
+        bar = scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), bar.minimum())
+        start = bar.value()
+        self._wheel(target, -1)
+        self.assertEqual(spin.value(), before)
+        self.assertGreater(bar.value(), start)
+        combo = self.window.manual_ratio_preset
+        combo.setEnabled(True)
+        combo.clearFocus()
+        index = combo.currentIndex()
+        self._wheel(combo, -1)
+        self.assertEqual(combo.currentIndex(), index)
+        spin.setFocus(Qt.FocusReason.MouseFocusReason)
+        APP.processEvents()
+        focused = spin.lineEdit() if spin.lineEdit() is not None else spin
+        self._wheel(focused, 1)
+        self.assertNotEqual(spin.value(), before)
+
     def test_subtitle_explains_dub_alignment(self) -> None:
         text = self.window.findChild(type(self.window.status_label), "subtitle")
         labels = [widget.text() for widget in self.window.findChildren(type(self.window.status_label))]
@@ -107,9 +153,11 @@ class WindowTests(unittest.TestCase):
         self.assertIn("口白帶", self.window.band_value.text())
         self.assertTrue(self.window.save_button.isEnabled())
         self.assertTrue(self.window.save_audio_button.isEnabled())
+        self.assertTrue(self.window.export_condition_button.isEnabled())
         self.window.show_result(_result(False))
         self.assertFalse(self.window.save_button.isEnabled())
         self.assertFalse(self.window.save_audio_button.isEnabled())
+        self.assertFalse(self.window.export_condition_button.isEnabled())
         self.assertIn("沒有把握", self.window.warning_label.text())
 
     def test_piecewise_result_shows_each_span(self) -> None:
@@ -348,6 +396,65 @@ class WindowTests(unittest.TestCase):
         self.assertIn("--sync 0:1250,25/24", self.window.sync_edit.text())
         self.assertNotIn("手動微調", self.window.offset_value.text())
         self.assertFalse(self.window.reset_manual_btn.isEnabled())
+
+    def test_manual_analysis_buttons_need_both_tracks_and_keep_auto_result(self) -> None:
+        self.assertEqual(self.window.check_manual_btn.text(), "檢查前中後")
+        self.assertEqual(self.window.lock_ratio_btn.text(), "同速重算延遲")
+        self.assertFalse(self.window.check_manual_btn.isEnabled())
+        self.assertFalse(self.window.lock_ratio_btn.isEnabled())
+        movie = self.root / "Movie.mkv"
+        dub = self.root / "dub.wav"
+        movie.write_bytes(b"")
+        dub.write_bytes(b"")
+        self.window.apply_media("movie", MediaInfo(movie, [_track(0, "jpn", "JP")], 1200.0))
+        self.assertFalse(self.window.check_manual_btn.isEnabled())
+        self.window.apply_media("external", MediaInfo(dub, [_track(0, "chi", "ZH")], 1200.0))
+        self.assertTrue(self.window.check_manual_btn.isEnabled())
+        self.assertTrue(self.window.lock_ratio_btn.isEnabled())
+
+        res = _result(True)
+        self.window.show_result(res)
+        checked = _result(True)
+        checked.manual_adjusted = True
+        checked.checked_manual = True
+        checked.checkpoints = [
+            CheckpointResult("頭段", 40.0, 1.25 + (25 / 24) * 40.0, 0.8, 12.0, True),
+            CheckpointResult("中段", 200.0, 1.25 + (25 / 24) * 200.0, 0.8, -8.0, True),
+            CheckpointResult("尾段", 400.0, 1.25 + (25 / 24) * 400.0, 0.8, 30.0, True),
+        ]
+        self.window._sync_manual_spins(checked)
+        self.window._render_result(checked)
+        self.assertIn("這組數字沒有被改掉", self.window.status_label.text())
+        self.assertIn("手動值波形檢查", self.window.checkpoint_value.text())
+        self.assertIn("頭段差", self.window.checkpoint_value.text())
+        self.assertEqual(self.window._auto_result.delay_ms, 1250)
+        self.assertFalse(self.window._auto_result.checked_manual)
+        self.window.reset_manual_tuning()
+        self.assertEqual(self.window.manual_delay_spin.value(), 1250)
+        self.assertNotIn("手動微調", self.window.offset_value.text())
+
+        locked = _result(True)
+        locked.ratio = 1.0
+        locked.ratio_num = 1
+        locked.ratio_den = 1
+        locked.offset = 0.5
+        locked.delay_ms = 500
+        locked.sync = "0:500,1/1"
+        locked.manual_adjusted = True
+        locked.checked_manual = True
+        locked.ratio_locked = True
+        locked.checkpoints = list(checked.checkpoints)
+        self.window._render_result(locked)
+        self.assertIn("速度比已固定為 1", self.window.status_label.text())
+        self.assertIn("前中後的時間差", self.window.status_label.text())
+        self.assertEqual(self.window._auto_result.delay_ms, 1250)
+
+        rejected = _result(False)
+        rejected.ratio_locked = True
+        rejected.checked_manual = True
+        self.window._render_result(rejected)
+        self.assertIn("沒有把握", self.window.warning_label.text())
+        self.assertNotIn("速度比已固定為 1", self.window.status_label.text())
 
     def test_multi_external_sources_same_mkv_realign_and_subtitle_sync(self) -> None:
         movie = self.root / "Movie.mkv"

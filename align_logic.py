@@ -22,11 +22,14 @@ ratio > 1 表示外部音軌偏快，mkvmerge 會把時間軸乘上這個比。
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -416,6 +419,8 @@ class AlignResult:
     segments: list[AlignSegment] = field(default_factory=list)
     piecewise: bool = False
     full_span: bool = False
+    checked_manual: bool = False
+    ratio_locked: bool = False
 
 
 def no_window_flags() -> int:
@@ -977,10 +982,67 @@ def apply_manual_tuning(
         piecewise=False,
         segments=[],
         full_span=base.full_span,
+        checked_manual=bool(base.checked_manual),
     )
     if is_manual and base.piecewise:
         tuned.notes.append("手動微調改回整軌同一組偏移和速度比。")
     return _fill_sync(tuned, track_id)
+
+
+CONDITION_KIND = "mkv-audio-align-condition"
+CONDITION_VERSION = 1
+
+
+def _segment_payload(seg: AlignSegment) -> dict:
+    num, den = int(seg.ratio_num), int(seg.ratio_den)
+    if num <= 0 or den <= 0:
+        num, den = ratio_fraction(seg.ratio)
+    return {
+        "ext_start": float(seg.ext_start),
+        "ext_end": float(seg.ext_end),
+        "offset": float(seg.offset),
+        "ratio": float(seg.ratio),
+        "ratio_num": int(num),
+        "ratio_den": int(den),
+        "cut": bool(seg.cut),
+        "lock_times": [float(item) for item in seg.lock_times],
+        "restart_ms": float(seg.restart_ms),
+    }
+
+
+def condition_payload(result: AlignResult) -> dict:
+    """把已接受的對齊結果寫成批次工具能讀的條件。手動微調只留整軌一組。"""
+    if not result.accepted:
+        raise AlignError("還沒有可匯出的對齊結果")
+    num, den = int(result.ratio_num), int(result.ratio_den)
+    if num <= 0 or den <= 0:
+        num, den = ratio_fraction(result.ratio)
+    piecewise = bool(result.piecewise and len(result.segments) >= 2 and not result.manual_adjusted)
+    segments = [_segment_payload(seg) for seg in result.segments] if piecewise else []
+    if piecewise:
+        summary = segment_summary_text(result)
+    else:
+        summary = f"延遲 {int(result.delay_ms):+d} ms，速度比 {num}/{den}"
+    return {
+        "kind": CONDITION_KIND,
+        "version": CONDITION_VERSION,
+        "offset": float(result.offset),
+        "ratio": float(result.ratio),
+        "delay_ms": int(result.delay_ms),
+        "ratio_num": int(num),
+        "ratio_den": int(den),
+        "sync": str(result.sync),
+        "piecewise": piecewise,
+        "manual": bool(result.manual_adjusted),
+        "segments": segments,
+        "summary": summary,
+    }
+
+
+def write_condition_file(path: Path, result: AlignResult) -> None:
+    dest = Path(path)
+    payload = condition_payload(result)
+    dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def offset_text(offset: float) -> str:
@@ -1065,7 +1127,42 @@ def _checkpoint_phrase(cp: CheckpointResult) -> str:
     return tag
 
 
+def _manual_check_text(result: AlignResult) -> str:
+    """手動值在前、中、尾和波形實際位置差幾毫秒。正值表示聲音比這組設定晚。"""
+    if not result.checkpoints:
+        return "手動值波形檢查：前、中、尾都對不上。"
+    order = ("頭段", "中段", "尾段")
+    by_label = {cp.label: cp for cp in result.checkpoints}
+    uses_span = any(cp.label in order for cp in result.checkpoints)
+    parts: list[str] = []
+    for label in order:
+        cp = by_label.get(label)
+        if cp is None:
+            if uses_span:
+                parts.append(f"{label}對不上")
+            continue
+        mark = "" if cp.inlier else "[偏離]"
+        parts.append(f"{label}差 {cp.residual_ms:+.0f}ms（分數 {cp.score:.2f}）{mark}")
+    for cp in result.checkpoints:
+        if cp.label in order:
+            continue
+        mark = "" if cp.inlier else "[偏離]"
+        parts.append(f"{cp.label}差 {cp.residual_ms:+.0f}ms（分數 {cp.score:.2f}）{mark}")
+    worst = max(abs(cp.residual_ms) for cp in result.checkpoints)
+    text = "手動值波形檢查：" + " · ".join(parts) + f"。最大 {worst:.0f}ms。"
+    missing = uses_span and any(label not in by_label for label in order)
+    if missing:
+        text += "有區段對不上。"
+    elif worst <= 40.0:
+        text += "前中後都接近這組設定。"
+    else:
+        text += "有位置差超過 40ms。"
+    return text
+
+
 def checkpoint_summary_text(result: AlignResult) -> str:
+    if result.checked_manual:
+        return _manual_check_text(result)
     spans = segment_summary_text(result)
     if not result.checkpoints:
         text = "短音訊（沒有足夠的共同音效錨點）"
@@ -1719,6 +1816,8 @@ def _refine_anchors(
     offset: float,
     ratio: float,
     env_hz: float,
+    *,
+    lock_ratio: bool = False,
 ) -> tuple[float, float, float, float] | None:
     any_query = next(iter(query.values()))
     length = len(any_query)
@@ -1762,6 +1861,9 @@ def _refine_anchors(
         return None
     t1 = first / env_hz
     t2 = second / env_hz
+    if lock_ratio:
+        new_offset = 0.5 * ((left[0] - ratio * t1) + (right[0] - ratio * t2))
+        return new_offset, float(ratio), left[1], right[1]
     new_ratio = (right[0] - left[0]) / (t2 - t1)
     if not (MIN_RATIO - 0.01 <= new_ratio <= MAX_RATIO + 0.01):
         return None
@@ -1939,6 +2041,74 @@ def align_arrays(
     return _result_from_match(match, weights, window, track_id)
 
 
+def match_fixed_ratio(
+    mkv_pcm: np.ndarray,
+    ext_pcm: np.ndarray,
+    ratio: float = 1.0,
+    *,
+    track_id: int = 0,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    """只在給定的速度比上找最佳偏移。一般對齊仍會搜尋多組速度比。"""
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    if not np.isfinite(ratio) or not (0.5 <= float(ratio) <= 2.0):
+        raise AlignError("速度比要介於 0.5 和 2 之間")
+    ratio = float(ratio)
+    mkv_bands, mkv_speech = extract_features(mkv_pcm)
+    ext_bands, ext_speech = extract_features(ext_pcm)
+    window = min(len(mkv_pcm), len(ext_pcm)) / SAMPLE_RATE
+    weights = _adapt_weights(mkv_bands, ext_bands)
+    if not weights:
+        result = _result_from_match(None, {}, window, track_id)
+        result.ratio_locked = True
+        return result
+    common = [key for key in weights if key in mkv_bands and key in ext_bands]
+    length = min(min(len(mkv_bands[key]), len(ext_bands[key])) for key in common)
+    reference = {key: mkv_bands[key][:length] for key in common}
+    query = {key: ext_bands[key][:length] for key in common}
+    speech_ref = None if mkv_speech is None else mkv_speech[:length]
+    speech_query = None if ext_speech is None else ext_speech[:length]
+    match = _match_ratio(reference, query, speech_ref, speech_query, weights, ratio, ENV_HZ)
+    if match is None:
+        result = _result_from_match(None, weights, window, track_id)
+        result.ratio_locked = True
+        return result
+    refined = _refine_anchors(reference, query, weights, match.offset, ratio, ENV_HZ, lock_ratio=True)
+    if refined is not None:
+        new_offset, new_ratio, anchor_a, anchor_b = refined
+        local = _score_near(match, new_offset, ENV_HZ)
+        if local + 0.03 >= match.score:
+            match.offset = new_offset
+            match.ratio = new_ratio
+            match.score = local
+            match.anchor_scores = (anchor_a, anchor_b)
+            lag_i = int(np.round(new_offset * ENV_HZ))
+            stretched = stretch_bands(query, new_ratio)
+            match.band_scores = {
+                key: pearson_at(reference[key], stretched[key], lag_i) for key in weights
+            }
+            if speech_ref is not None and speech_query is not None:
+                speech = stretch_bands({"speech": speech_query}, new_ratio)["speech"]
+                match.speech_score = pearson_at(speech_ref, speech, lag_i)
+            match.overlap_seconds = _overlap_seconds(
+                len(next(iter(reference.values()))),
+                len(next(iter(stretched.values()))),
+                new_offset * ENV_HZ,
+                ENV_HZ,
+            )
+    ok, reason = _accepted(match, weights)
+    result = _result_from_match(match, weights, window, track_id)
+    result.accepted = True
+    result.manual_adjusted = True
+    result.ratio_locked = True
+    result.reason = "" if ok else reason
+    if not ok:
+        result.notes.append(f"同速重算的重合不算穩（{reason}）。")
+    result.notes.append("速度比固定後，只重算了延遲。")
+    return _fill_sync(result, track_id)
+
+
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", re.IGNORECASE)
 
 
@@ -2015,6 +2185,8 @@ def _measure_checkpoint_pcm(
     ext_start_s: float,
     cur_ratio: float,
     label: str,
+    *,
+    lock_ratio: bool = False,
 ) -> CheckpointResult | None:
     if len(mkv_slice) < SAMPLE_RATE * 6 or len(ext_slice) < SAMPLE_RATE * 6:
         return None
@@ -2044,7 +2216,7 @@ def _measure_checkpoint_pcm(
         return lag, sc, prom, r
 
     best_try = try_ratio(cur_ratio)
-    if best_try is None or best_try[1] < 0.32:
+    if not lock_ratio and (best_try is None or best_try[1] < 0.32):
         for r_cand in _FILM_RATIOS:
             if abs(r_cand - cur_ratio) < 1e-5:
                 continue
@@ -3047,6 +3219,238 @@ def _verify_checkpoints_files(
     return _fill_sync(result, external_track_id)
 
 
+def plan_manual_checkpoints(
+    ext_duration: float | None,
+    movie_duration: float | None,
+    offset: float,
+    ratio: float,
+    start_ext: float = 0.0,
+    start_mkv: float = 0.0,
+) -> list[tuple[str, float, float]]:
+    """手動檢查只用前、中、尾三點。回傳 (標籤, 外部起始秒, 取樣長度秒)。"""
+    safe_ratio = max(float(ratio), 0.5)
+    candidates: list[float] = []
+    if ext_duration is not None and ext_duration > 0:
+        candidates.append(float(ext_duration))
+    if movie_duration is not None and movie_duration > 0:
+        est_ext = (float(movie_duration) - float(offset)) / safe_ratio
+        if est_ext > 0:
+            candidates.append(est_ext)
+    if not candidates:
+        return []
+    usable_end = min(candidates)
+    lo_ext = max(float(start_ext), 0.0, (float(start_mkv) - float(offset)) / safe_ratio)
+    usable_span = usable_end - lo_ext
+    if usable_span < 24.0:
+        return []
+    probe = min(45.0, max(20.0, usable_span * 0.18))
+    hi_ext = usable_end - probe
+    if hi_ext - lo_ext < 16.0:
+        probe = max(8.0, usable_span / 4.0)
+        hi_ext = usable_end - probe
+        if hi_ext - lo_ext < 12.0:
+            return []
+    specs = (("頭段", 0.05), ("中段", 0.50), ("尾段", 0.92))
+    return [(label, lo_ext + frac * (hi_ext - lo_ext), probe) for label, frac in specs]
+
+
+def measure_manual_alignment(
+    *,
+    ffmpeg: str,
+    movie: Path,
+    movie_audio_index: int,
+    external: Path,
+    external_audio_index: int,
+    track_id: int,
+    offset: float,
+    ratio: float,
+    movie_duration: float | None = None,
+    external_duration: float | None = None,
+    start_mkv: float = 0.0,
+    start_ext: float = 0.0,
+    base: AlignResult | None = None,
+    on_status=None,
+    cancel: threading.Event | None = None,
+) -> AlignResult:
+    """用固定的手動偏移和速度比抽前、中、尾。只回報時間差，不改這組數字。"""
+    locked = bool(base.ratio_locked) if base is not None else False
+    tuned = apply_manual_tuning(base, float(offset), float(ratio), track_id, is_manual=True)
+    tuned.sample_start_mkv = float(start_mkv)
+    tuned.sample_start_ext = float(start_ext)
+    m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, Path(movie))
+    e_dur = (
+        external_duration
+        if (external_duration and external_duration > 0)
+        else probe_media_duration(ffmpeg, Path(external))
+    )
+    checkpoints = plan_manual_checkpoints(e_dur, m_dur, tuned.offset, tuned.ratio, start_ext, start_mkv)
+    if not checkpoints:
+        raise AlignError("可用的重疊太短，沒辦法分前、中、尾檢查。")
+    if on_status is not None:
+        on_status(8, f"正在用手動值檢查前、中、尾，共 {len(checkpoints)} 點", True)
+    matched: list[CheckpointResult] = []
+    margin = 22.0
+    for index, (label, ext_start, probe_len) in enumerate(checkpoints):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if on_status is not None:
+            pct = 15 + int((index + 1) / len(checkpoints) * 80)
+            on_status(pct, f"正在檢查{label}（{_clock(ext_start).split('.')[0]}）", False)
+        pred_mkv = tuned.offset + tuned.ratio * ext_start
+        mkv_start = max(0.0, pred_mkv - margin)
+        mkv_len = probe_len * tuned.ratio + 2.0 * margin
+        try:
+            ext_slice = _decode_pcm(
+                ffmpeg,
+                Path(external),
+                start=ext_start,
+                duration=probe_len,
+                audio_index=external_audio_index,
+                cancel=cancel,
+            )
+            mkv_slice = _decode_pcm(
+                ffmpeg,
+                Path(movie),
+                start=mkv_start,
+                duration=mkv_len,
+                audio_index=movie_audio_index,
+                cancel=cancel,
+            )
+        except AlignError:
+            continue
+        cp = _measure_checkpoint_pcm(
+            mkv_slice, mkv_start, ext_slice, ext_start, tuned.ratio, label, lock_ratio=True
+        )
+        if cp is None:
+            continue
+        cp.residual_ms = float((cp.mkv_time - (tuned.offset + tuned.ratio * cp.ext_time)) * 1000.0)
+        cp.inlier = abs(cp.residual_ms) <= 40.0
+        matched.append(cp)
+    tuned.checkpoints = matched
+    tuned.checked_manual = True
+    tuned.ratio_locked = locked
+    tuned.piecewise = False
+    tuned.segments = []
+    drifts = [abs(cp.residual_ms) for cp in matched]
+    tuned.max_drift_ms = max(drifts) if drifts else None
+    tuned.notes.append(_manual_check_text(tuned))
+    if on_status is not None:
+        on_status(100, "手動值檢查完成", True)
+    return _fill_sync(tuned, track_id)
+
+
+def minimize_locked_offset(result: AlignResult, track_id: int | None = None) -> AlignResult:
+    """速度比維持鎖定值，把延遲改成讓前、中、尾的最大時間差最小。
+
+    每一點各自對上的延遲是 mkv_time − ratio × ext_time。
+    單一延遲取這些值的最小與最大的中點，最大殘差就會最小。
+    """
+    if not result.checkpoints:
+        return result
+    ratio = float(result.ratio)
+    locals_s = [float(cp.mkv_time) - ratio * float(cp.ext_time) for cp in result.checkpoints]
+    new_offset = 0.5 * (min(locals_s) + max(locals_s))
+    delay_ms = int(np.round(np.float64(new_offset) * 1000.0))
+    result.offset = delay_ms / 1000.0
+    for cp in result.checkpoints:
+        cp.residual_ms = float((cp.mkv_time - (result.offset + ratio * cp.ext_time)) * 1000.0)
+        cp.inlier = abs(cp.residual_ms) <= 40.0
+    drifts = [abs(cp.residual_ms) for cp in result.checkpoints]
+    result.max_drift_ms = max(drifts) if drifts else None
+    result.ratio_locked = True
+    result.checked_manual = True
+    result.manual_adjusted = True
+    result.piecewise = False
+    result.segments = []
+    result.notes = [note for note in result.notes if not str(note).startswith("手動值波形檢查")]
+    result.notes.append(f"已依前、中、尾把延遲收到最大時間差最小（延遲 {delay_ms:+d} ms）。")
+    result.notes.append(_manual_check_text(result))
+    if track_id is None:
+        head = str(result.sync).split(":", 1)[0]
+        try:
+            track_id = int(head)
+        except ValueError:
+            track_id = 0
+    return _fill_sync(result, track_id)
+
+
+def align_files_fixed_ratio(
+    movie: Path,
+    movie_track: AudioTrack,
+    external: Path,
+    external_track: AudioTrack,
+    *,
+    ffmpeg: str,
+    ratio: float = 1.0,
+    movie_duration: float | None = None,
+    external_duration: float | None = None,
+    on_status=None,
+    cancel: threading.Event | None = None,
+    start_mkv: float = 0.0,
+    start_ext: float = 0.0,
+    windows: list[float] | tuple[float, ...] | None = None,
+    full_span: bool = False,
+) -> AlignResult:
+    """把速度比固定住，只在使用者指定的取樣範圍重算偏移。"""
+    start_mkv = max(0.0, float(start_mkv))
+    start_ext = max(0.0, float(start_ext))
+    requested = None if windows is None else [float(step) for step in windows if float(step) > 0]
+    if not full_span and windows is not None and (not requested or max(requested) < MIN_OVERLAP_S):
+        raise AlignError(f"比對區間至少要 {int(MIN_OVERLAP_S)} 秒。")
+    m_dur = movie_duration if (movie_duration and movie_duration > 0) else probe_media_duration(ffmpeg, Path(movie))
+    e_dur = (
+        external_duration
+        if (external_duration and external_duration > 0)
+        else probe_media_duration(ffmpeg, Path(external))
+    )
+    remain_m = None if not (m_dur and m_dur > 0) else m_dur - start_mkv
+    remain_e = None if not (e_dur and e_dur > 0) else e_dur - start_ext
+    known = [value for value in (remain_m, remain_e) if value is not None]
+    if known and min(known) < MIN_OVERLAP_S:
+        raise AlignError(f"取樣起點之後剩下的音訊不到 {int(MIN_OVERLAP_S)} 秒，請把起點往前移。")
+    if full_span:
+        window = hard_span_length(remain_m, remain_e)
+    elif requested:
+        window = float(requested[-1])
+    else:
+        window = 300.0
+    if known:
+        window = min(window, min(known))
+    if window < MIN_OVERLAP_S:
+        raise AlignError(f"比對區間至少要 {int(MIN_OVERLAP_S)} 秒。")
+    if on_status is not None:
+        on_status(5, f"速度比固定為 {ratio:.6f}，正在重算延遲", True)
+    mkv_pcm = _decode_pcm(
+        ffmpeg,
+        Path(movie),
+        duration=window,
+        audio_index=movie_track.ffmpeg_index,
+        cancel=cancel,
+        start=start_mkv,
+        accurate=True,
+    )
+    ext_pcm = _decode_pcm(
+        ffmpeg,
+        Path(external),
+        duration=window,
+        audio_index=external_track.ffmpeg_index,
+        cancel=cancel,
+        start=start_ext,
+        accurate=True,
+    )
+    got = min(len(mkv_pcm), len(ext_pcm)) / SAMPLE_RATE
+    result = match_fixed_ratio(mkv_pcm, ext_pcm, ratio, track_id=external_track.track_id, cancel=cancel)
+    del mkv_pcm, ext_pcm
+    result.window_seconds = got
+    result.full_span = full_span
+    result = _place_sample(result, start_mkv, start_ext, external_track.track_id)
+    result.ratio_locked = True
+    result.manual_adjusted = True
+    if result.accepted:
+        result.notes.insert(0, f"速度比固定為 {result.ratio_num}/{result.ratio_den}，已依取樣範圍重算延遲。")
+    return result
+
+
 def _place_sample(result: AlignResult, start_mkv: float, start_ext: float, track_id: int) -> AlignResult:
     result.offset = lift_sample_offset(result.offset, result.ratio, start_mkv, start_ext)
     result.sample_start_mkv = float(start_mkv)
@@ -3546,245 +3950,160 @@ def quote_command(args: list[str]) -> str:
     return " ".join(parts)
 
 
-_AUDIO_BITRATE_RE = re.compile(r"Audio:[^\r\n]*?(\d+)\s*kb/s", re.IGNORECASE)
-_EXPORT_DIRECT_EXT = {
-    ".ac3", ".eac3", ".ec3", ".aac", ".m4a", ".m4b", ".mp3", ".mp2",
-    ".flac", ".wav", ".aif", ".aiff", ".ogg", ".opus", ".mka", ".dts",
-}
+def _import_batch():
+    """載入同層 AudioAlignBatch 的無損套用。兩邊維持同一套做法。"""
+    name = "audio_align_batch_logic"
+    cached = sys.modules.get(name)
+    if cached is not None:
+        return cached
+    script = Path(__file__).resolve().parent.parent / "AudioAlignBatch" / "batch_logic.py"
+    if not script.is_file():
+        raise AlignError("找不到同層的 AudioAlignBatch，無法無損另存音軌")
+    spec = importlib.util.spec_from_file_location(name, script)
+    if spec is None or spec.loader is None:
+        raise AlignError("找不到同層的 AudioAlignBatch，無法無損另存音軌")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def probe_audio_bitrate_kbps(ffmpeg: str, path: Path, audio_index: int = 0) -> int | None:
-    """從 ffmpeg 檔頭輸出讀取指定音軌的原始位元率（kb/s）。"""
-    resolved = str(Path(ffmpeg)) if Path(ffmpeg).is_file() else (which(ffmpeg) or "")
-    if not resolved:
-        return None
+def _batch_condition(batch, result: AlignResult):
+    if not result.accepted:
+        raise AlignError("還沒有可匯出的對齊結果")
     try:
-        proc = subprocess.run(
-            [resolved, "-hide_banner", "-i", str(path)],
-            capture_output=True,
-            timeout=15,
-            creationflags=no_window_flags(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    stderr = proc.stderr.decode("utf-8", "replace")
-    audio_lines = [line for line in stderr.splitlines() if "Stream #" in line and "Audio:" in line]
-    if 0 <= audio_index < len(audio_lines):
-        match = _AUDIO_BITRATE_RE.search(audio_lines[audio_index])
-        if match:
-            value = int(match.group(1))
-            if value > 0:
-                return value
-    return None
+        return batch.condition_from_payload(condition_payload(result))
+    except batch.BatchError as exc:
+        raise AlignError(str(exc)) from exc
 
 
-def native_audio_extension(external: Path, track: AudioTrack) -> str:
-    """決定另存對齊後外部音軌的副檔名：原檔已是音訊格式就保留原副檔名，否則依編碼選對應音訊副檔名。"""
-    ext = Path(external).suffix.lower()
-    if ext in _EXPORT_DIRECT_EXT:
-        return ext
-    codec = (track.codec or "").lower()
-    if "e-ac-3" in codec or "eac3" in codec:
-        return ".eac3"
-    if "ac-3" in codec or "ac3" in codec:
-        return ".ac3"
-    if "flac" in codec:
-        return ".flac"
-    if "opus" in codec:
-        return ".opus"
-    if "vorbis" in codec:
-        return ".ogg"
-    if "mp3" in codec or "mpeg-1 layer 3" in codec or "l3" in codec:
-        return ".mp3"
-    if "alac" in codec or "aac" in codec:
-        return ".m4a"
-    if "pcm" in codec:
-        return ".wav"
-    if "dts" in codec or "dca" in codec:
-        return ".dts"
-    return ".mka"
+def _source_layout(batch, mkvmerge: str, source: Path):
+    info = batch.identify_media(mkvmerge, source)
+    audios = tuple(track for track in info.tracks if track.type == "audio")
+    if not audios:
+        raise AlignError("檔案裡沒有音軌")
+    has_video = any(track.type == "video" for track in info.tracks)
+    return len(audios) == 1 and not has_video, info
 
 
-def build_audio_output_path(external: Path, track: AudioTrack, suffix: str = "_aligned") -> Path:
-    suffix = validate_suffix(suffix)
-    src = Path(external)
-    ext = native_audio_extension(src, track)
-    parent = src.parent
-    stem = src.stem
-    candidate = parent / f"{stem}{suffix}{ext}"
-    src_resolved = src.resolve()
-    number = 2
-    while candidate.exists() or _same_file(candidate, src_resolved):
-        candidate = parent / f"{stem}{suffix} ({number}){ext}"
-        number += 1
-        if number > 10000:
-            raise AlignError("找不到可用的輸出音軌檔名")
-    return candidate
+def _require_selected(info, track: AudioTrack) -> None:
+    audios = tuple(item for item in info.tracks if item.type == "audio")
+    if any(item.id == track.track_id for item in audios):
+        return
+    raise AlignError("這條音軌不在檔案裡")
 
 
-def _codec_encoder_for_mka(codec_lower: str, channels: int, br: int | None) -> list[str]:
-    multich = channels >= 6
-    if "e-ac-3" in codec_lower or "eac3" in codec_lower:
-        return ["-c:a", "eac3", "-b:a", f"{br or (640 if multich else 256)}k"]
-    if "ac-3" in codec_lower or "ac3" in codec_lower:
-        return ["-c:a", "ac3", "-b:a", f"{min(640, br or (448 if multich else 192))}k"]
-    if "aac" in codec_lower:
-        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
-    if "opus" in codec_lower:
-        return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
-    if "vorbis" in codec_lower:
-        return ["-c:a", "libvorbis", "-q:a", "6"]
-    if "mp3" in codec_lower or "layer 3" in codec_lower:
-        return ["-c:a", "libmp3lame", "-b:a", f"{min(320, br or 256)}k"]
-    if "pcm" in codec_lower:
-        return ["-c:a", "pcm_s16le"]
-    return ["-c:a", "flac"]
-
-
-def audio_encoder_args(ext: str, track: AudioTrack, bitrate_kbps: int | None = None) -> list[str]:
-    ext = ext.lower()
-    codec_lower = (track.codec or "").lower()
-    channels = int(track.channels or 2)
-    multich = channels >= 6
-    br = bitrate_kbps if (bitrate_kbps and bitrate_kbps > 0) else None
-
-    if ext == ".ac3":
-        return ["-c:a", "ac3", "-b:a", f"{min(640, br or (448 if multich else 192))}k"]
-    if ext in {".eac3", ".ec3"}:
-        return ["-c:a", "eac3", "-b:a", f"{br or (640 if multich else 256)}k"]
-    if ext == ".aac":
-        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
-    if ext in {".m4a", ".m4b"}:
-        if "alac" in codec_lower:
-            return ["-c:a", "alac"]
-        return ["-c:a", "aac", "-b:a", f"{br or (320 if multich else 192)}k"]
-    if ext == ".mp3":
-        return ["-c:a", "libmp3lame", "-b:a", f"{min(320, br or 256)}k"]
-    if ext == ".mp2":
-        return ["-c:a", "mp2", "-b:a", f"{min(384, br or 256)}k"]
-    if ext == ".flac":
-        return ["-c:a", "flac"]
-    if ext == ".wav":
-        return ["-c:a", "pcm_s16le"]
-    if ext in {".aif", ".aiff"}:
-        return ["-c:a", "pcm_s16be"]
-    if ext == ".opus":
-        return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
-    if ext == ".ogg":
-        if "opus" in codec_lower:
-            return ["-c:a", "libopus", "-b:a", f"{br or (256 if multich else 128)}k"]
-        return ["-c:a", "libvorbis", "-q:a", "6"]
-    if ext == ".dts":
-        return ["-c:a", "dca", "-strict", "-2", "-b:a", f"{br or (768 if multich else 384)}k"]
-    return _codec_encoder_for_mka(codec_lower, channels, br)
-
-
-def build_audio_export_command(
-    ffmpeg: str,
-    external: Path,
+def plan_aligned_audio(
+    source: Path,
     track: AudioTrack,
-    offset: float,
-    ratio: float,
-    output: Path,
-    *,
-    bitrate_kbps: int | None = None,
-) -> list[str]:
-    """組成 ffmpeg 命令，將外部音軌套用對齊後的 offset 與 ratio 並重新存成原音軌格式。"""
-    external_path = Path(external)
-    output_path = Path(output)
-    if _same_file(output_path, external_path.resolve()):
-        raise AlignError("輸出不能覆蓋原始外部音軌")
-    if not np.isfinite(offset) or not np.isfinite(ratio) or not (0.2 <= ratio <= 5.0):
-        raise AlignError("對齊偏移或速度比數值異常")
-
-    filters: list[str] = []
-    if abs(float(ratio) - 1.0) > 1e-6:
-        tempo = 1.0 / float(ratio)
-        while tempo < 0.5:
-            filters.append("atempo=0.5")
-            tempo /= 0.5
-        while tempo > 2.0:
-            filters.append("atempo=2.0")
-            tempo /= 2.0
-        filters.append(f"atempo={tempo:.8f}")
-
-    if offset > 0.0005:
-        delay_ms = int(round(float(offset) * 1000.0))
-        filters.append(f"adelay={delay_ms}:all=1")
-    elif offset < -0.0005:
-        trim_s = -float(offset)
-        filters.append(f"atrim=start={trim_s:.6f}")
-        filters.append("asetpts=PTS-STARTPTS")
-
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-v", "error",
-        "-progress", "pipe:1",
-        "-nostats",
-        "-i", str(external_path),
-        "-map", f"0:a:{track.ffmpeg_index}",
-        "-vn", "-sn", "-dn",
-    ]
-    if filters:
-        cmd.extend(["-af", ",".join(filters)])
-        cmd.extend(audio_encoder_args(output_path.suffix, track, bitrate_kbps))
-    elif external_path.suffix.lower() == output_path.suffix.lower():
-        cmd.extend(["-c:a", "copy"])
-    else:
-        cmd.extend(audio_encoder_args(output_path.suffix, track, bitrate_kbps))
-    cmd.append(str(output_path))
-    return cmd
-
-
-def run_ffmpeg_export(
-    args: list[str],
-    total_duration: float | None = None,
-    on_progress=None,
-    cancel: threading.Event | None = None,
-) -> None:
-    """執行 ffmpeg 音軌輸出並回報進度（0–100）。"""
-    proc = subprocess.Popen(
-        args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        creationflags=no_window_flags(),
-    )
-    assert proc.stdout is not None
-    assert proc.stderr is not None
-    err_box: list[bytes] = []
-
-    def drain() -> None:
-        err_box.append(proc.stderr.read())
-
-    drainer = threading.Thread(target=drain, daemon=True)
-    drainer.start()
-    code = 1
+    result: AlignResult,
+    suffix: str,
+    mkvmerge: str,
+    ffmpeg: str,
+) -> tuple[Path, str]:
+    """決定無損另存的路徑。單一音訊檔沿用批次工具的容器規則。"""
+    batch = _import_batch()
+    condition = _batch_condition(batch, result)
+    src = Path(source)
     try:
-        for raw in proc.stdout:
-            if cancel is not None and cancel.is_set():
-                proc.kill()
-                raise Cancelled()
-            line = raw.decode("utf-8", "replace").strip()
-            if line.startswith("out_time_us=") and total_duration and total_duration > 0 and on_progress is not None:
-                try:
-                    us = int(line.split("=", 1)[1])
-                    pct = max(0, min(99, int((us / 1_000_000.0) / total_duration * 100)))
-                    on_progress(pct)
-                except ValueError:
-                    pass
-            elif line == "progress=end" and on_progress is not None:
-                on_progress(100)
-        code = proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
-        drainer.join(timeout=5)
-        _close_pipes(proc)
-    if cancel is not None and cancel.is_set():
-        raise Cancelled()
-    if code != 0:
-        err = b"".join(err_box).decode("utf-8", "replace").strip()
-        raise AlignError(err or f"ffmpeg 結束碼 {code}")
+        direct, info = _source_layout(batch, mkvmerge, src)
+        if not direct:
+            _require_selected(info, track)
+            output = batch.build_output_path(src, suffix, ".mka")
+            return output, "這個檔案含有影像或其他音軌，只取出對齊的那一條，原始編碼封進 .mka。"
+        plan = batch.plan_apply(src, condition, suffix, mkvmerge=mkvmerge, ffmpeg=ffmpeg)
+        return plan.output, plan.note
+    except batch.BatchError as exc:
+        raise AlignError(str(exc)) from exc
+
+
+def export_aligned_audio(
+    source: Path,
+    track: AudioTrack,
+    result: AlignResult,
+    suffix: str,
+    *,
+    mkvmerge: str,
+    ffmpeg: str,
+    cancel: threading.Event | None = None,
+    on_progress=None,
+    on_log=None,
+) -> Path:
+    """用 AudioAlignBatch 的無損方式另存。不修改來源，也不重新編碼有損音訊。"""
+    batch = _import_batch()
+    condition = _batch_condition(batch, result)
+    src = Path(source)
+    if on_log is not None:
+        on_log(batch.describe(condition))
+    try:
+        direct, info = _source_layout(batch, mkvmerge, src)
+        if direct:
+            applied = batch.apply_alignment(
+                src,
+                condition,
+                suffix,
+                mkvmerge=mkvmerge,
+                ffmpeg=ffmpeg,
+                cancel=cancel,
+                on_progress=on_progress,
+                on_log=on_log,
+            )
+            return applied.output
+        _require_selected(info, track)
+        if on_log is not None:
+            on_log("這個檔案含有影像或其他音軌，只取出對齊的那一條，原始編碼封進 .mka。")
+        return _export_isolated_track(
+            batch, src, track, condition, suffix, mkvmerge, ffmpeg, cancel, on_progress, on_log
+        )
+    except batch.Cancelled:
+        raise Cancelled() from None
+    except batch.BatchError as exc:
+        raise AlignError(str(exc)) from exc
+
+
+def _export_isolated_track(
+    batch,
+    source: Path,
+    track: AudioTrack,
+    condition,
+    suffix: str,
+    mkvmerge: str,
+    ffmpeg: str,
+    cancel: threading.Event | None,
+    on_progress,
+    on_log,
+) -> Path:
+    with tempfile.TemporaryDirectory(prefix="align-audio-") as raw:
+        staged = Path(raw) / "track.mka"
+        args = [
+            mkvmerge,
+            "--ui-language", "en",
+            "--output-charset", "UTF-8",
+            "-o", str(staged),
+            "--audio-tracks", str(track.track_id),
+            "--no-video",
+            "--no-subtitles",
+            "--no-chapters",
+            "--no-attachments",
+            "--no-buttons",
+            "--no-global-tags",
+            str(source),
+        ]
+        if on_log is not None:
+            on_log(quote_command(args))
+        run_mkvmerge(args, cancel=cancel)
+        applied = batch.apply_alignment(
+            staged,
+            condition,
+            suffix,
+            mkvmerge=mkvmerge,
+            ffmpeg=ffmpeg,
+            cancel=cancel,
+            on_progress=on_progress,
+            on_log=on_log,
+        )
+        final = batch.build_output_path(source, suffix, applied.output.suffix)
+        if _same_file(final, source.resolve()):
+            raise AlignError("輸出不能覆蓋原始外部音軌")
+        shutil.move(str(applied.output), str(final))
+        return final
