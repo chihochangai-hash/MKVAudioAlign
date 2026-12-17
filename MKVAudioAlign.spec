@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+_batch_logic = Path(SPECPATH).parent / "AudioAlignBatch" / "batch_logic.py"
 
 a = Analysis(
     ['align_app.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[(str(_batch_logic), ".")],
     hiddenimports=['scipy._cyutility'],
     hookspath=[],
     hooksconfig={},

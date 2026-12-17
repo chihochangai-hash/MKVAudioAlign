@@ -3950,15 +3950,30 @@ def quote_command(args: list[str]) -> str:
     return " ".join(parts)
 
 
+def _batch_script_path() -> Path:
+    """原始碼跟同層 AudioAlignBatch 共用；打包後改找內嵌或執行檔旁的檔。"""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "batch_logic.py")
+        candidates.append(Path(sys.executable).resolve().parent / "batch_logic.py")
+    here = Path(__file__).resolve().parent
+    candidates.append(here / "batch_logic.py")
+    candidates.append(here.parent / "AudioAlignBatch" / "batch_logic.py")
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise AlignError("找不到同層的 AudioAlignBatch，無法無損另存音軌")
+
+
 def _import_batch():
     """載入同層 AudioAlignBatch 的無損套用。兩邊維持同一套做法。"""
     name = "audio_align_batch_logic"
     cached = sys.modules.get(name)
     if cached is not None:
         return cached
-    script = Path(__file__).resolve().parent.parent / "AudioAlignBatch" / "batch_logic.py"
-    if not script.is_file():
-        raise AlignError("找不到同層的 AudioAlignBatch，無法無損另存音軌")
+    script = _batch_script_path()
     spec = importlib.util.spec_from_file_location(name, script)
     if spec is None or spec.loader is None:
         raise AlignError("找不到同層的 AudioAlignBatch，無法無損另存音軌")
